@@ -115,6 +115,32 @@ public sealed class PlanRunState
 {
     public HashSet<string> Added { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> Updated { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public PlanRunState Clone()
+    {
+        var c = new PlanRunState();
+        c.Added.UnionWith(Added);
+        c.Updated.UnionWith(Updated);
+        return c;
+    }
+}
+
+/// <summary>
+/// 1つの受信ファイルで行った変更。途中でエラーになったら、これを使って元に戻す。
+/// （元に戻さないと、次の実行で取り込み直したときに、今回追加した行が「上書き」と判定されて「新規」が消える）
+/// </summary>
+public sealed class FileChanges
+{
+    /// <summary>入荷予定ファイル → 変更前の中身（ファイルが無かったときは null）</summary>
+    public Dictionary<string, byte[]?> PlanOriginals { get; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>入荷予定ファイル → この受信ファイルを処理する前の PlanRunState（無かったときは null）</summary>
+    public Dictionary<string, PlanRunState?> RunStateSnapshots { get; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>この受信ファイルで初めて「今回分割ファイルを作った」に加えたオーダーフォルダ</summary>
+    public List<string> AddedFolders { get; } = new();
+    /// <summary>oldフォルダへ移動した分割CSV</summary>
+    public List<string> MovedSplitFiles { get; } = new();
+
+    public bool IsEmpty => PlanOriginals.Count == 0 && AddedFolders.Count == 0 && MovedSplitFiles.Count == 0;
 }
 
 /// <summary>見出し付きの表データ</summary>
@@ -122,6 +148,8 @@ public sealed class Table
 {
     public List<string> Header { get; } = new();
     public List<List<string>> Rows { get; } = new();
+    /// <summary>読み込むときに飛ばした空行のシート上の行番号（入荷予定ファイルを読んだときだけ）</summary>
+    public List<int> BlankSheetRows { get; } = new();
 
     public int IndexOf(string column) => Header.FindIndex(h => h == column);
 }
@@ -130,14 +158,12 @@ internal static class Program
 {
     private static StreamWriter? _log;
 
-    // 処理中の受信ファイルで、入荷予定ファイルへのマージが終わったオーダーの数
-    private static int _mergedInCurrentFile;
-
     private static int Main(string[] args)
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
         string settingsPath = args.Length > 0 ? args[0] : Path.Combine(AppContext.BaseDirectory, "settings.json");
+        FileStream? runLock = null;
 
         try
         {
@@ -154,6 +180,19 @@ internal static class Program
                 OpenLog(logSettings.LogRetentionDays, logSettings.LogMaxSizeKB);
             }
             var encoding = GetEncoding(settings.CsvEncoding);
+
+            // 同時に2つ動くと、同じ入荷予定ファイルを同時に書き換えて壊すおそれがあるので、ロックを取る
+            // （ロックファイルは開いている間だけ有効。プロセスが落ちても OS が解放する）
+            try
+            {
+                runLock = new FileStream(Path.Combine(AppContext.BaseDirectory, "logs", "ArrivalPlanMerger.lock"),
+                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException)
+            {
+                Log("[エラー] 別の ArrivalPlanMerger が実行中のため、何もせずに終了します。");
+                return 3;
+            }
 
             var excelFiles = Directory.GetFiles(settings.InputFolder, "*.xlsx")
                 .Where(f => !Path.GetFileName(f).StartsWith("~$")) // Excelが開いているときのロックファイルを除外
@@ -174,21 +213,21 @@ internal static class Program
             var runStates = new Dictionary<string, PlanRunState>(StringComparer.OrdinalIgnoreCase);
             foreach (var file in excelFiles)
             {
-                _mergedInCurrentFile = 0;
+                var changes = new FileChanges();
                 try
                 {
-                    ProcessExcel(file, settings, encoding, processedFolders, runStates);
+                    ProcessExcel(file, settings, encoding, processedFolders, runStates, changes);
                     MoveToProcessed(file, settings);
                 }
                 catch (Exception ex)
                 {
                     errorCount++;
                     Log($"[エラー] {Path.GetFileName(file)}: {ex.Message}");
-                    // 途中までマージしたファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
-                    // そのとき、今回追加した行は「上書き」と判定されて「新規」が消える
-                    if (_mergedInCurrentFile > 0)
-                        Log($"[警告] {Path.GetFileName(file)} は {_mergedInCurrentFile} 件のオーダーをマージ済みです。"
-                            + "次の実行で取り込み直すと、それらのオーダーで今回追加した行の「新規」が消えることがあります。");
+                    // このファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
+                    // 途中までマージしていると、そのとき今回追加した行が「上書き」と判定されて「新規」が消えるので、元に戻す
+                    if (!changes.IsEmpty && !Rollback(changes, processedFolders, runStates))
+                        Log($"[警告] {Path.GetFileName(file)} の変更を一部元に戻せませんでした。"
+                            + "次の実行で取り込み直すと、上のオーダーで今回追加した行の「新規」が消えることがあります。");
                 }
             }
 
@@ -218,15 +257,58 @@ internal static class Program
         }
         finally
         {
+            runLock?.Dispose();
             _log?.Dispose();
         }
+    }
+
+    /// <summary>1つの受信ファイルで行った変更を元に戻す。全部戻せたら true</summary>
+    private static bool Rollback(FileChanges ch, HashSet<string> processedFolders, Dictionary<string, PlanRunState> runStates)
+    {
+        bool ok = true;
+        foreach (var (plan, original) in ch.PlanOriginals)
+        {
+            try
+            {
+                if (original != null)
+                {
+                    string tmp = plan + ".rollback.tmp";
+                    File.WriteAllBytes(tmp, original);
+                    File.Move(tmp, plan, overwrite: true);
+                }
+                else if (File.Exists(plan))
+                {
+                    File.Delete(plan);   // この受信ファイルで新しく作った入荷予定ファイル
+                }
+            }
+            catch (Exception ex)
+            {
+                ok = false;
+                Log($"[エラー] 入荷予定ファイルを元に戻せませんでした: {plan} ({ex.Message})");
+            }
+        }
+        foreach (var (plan, snapshot) in ch.RunStateSnapshots)
+        {
+            if (snapshot == null) runStates.Remove(plan);
+            else runStates[plan] = snapshot;
+        }
+        foreach (var folder in ch.AddedFolders)
+            processedFolders.Remove(folder);
+        foreach (var moved in ch.MovedSplitFiles)
+        {
+            try { File.Delete(moved); } catch { /* 残っても取り込み直したときに _2 が付くだけ */ }
+        }
+
+        if (ok && ch.PlanOriginals.Count > 0)
+            Log($"このファイルで変更した入荷予定ファイル {ch.PlanOriginals.Count} 件を元に戻しました。次の実行で取り込み直します。");
+        return ok;
     }
 
     // ---------------------------------------------------------------
     // 1ファイル分の処理
     // ---------------------------------------------------------------
     private static void ProcessExcel(string excelPath, Settings s, Encoding enc, HashSet<string> processedFolders,
-                                     Dictionary<string, PlanRunState> runStates)
+                                     Dictionary<string, PlanRunState> runStates, FileChanges changes)
     {
         Log($"--- {Path.GetFileName(excelPath)} ---");
 
@@ -265,7 +347,8 @@ internal static class Program
             // ⑤ オーダー別フォルダ（オーダー番号：オーダー名）に移動する
             string? folder = GetOrderFolder(s, order, name);
             if (folder == null) continue;
-            processedFolders.Add(Path.GetFullPath(folder).TrimEnd('\\', '/'));
+            string fullFolder = Path.GetFullPath(folder).TrimEnd('\\', '/');
+            if (processedFolders.Add(fullFolder)) changes.AddedFolders.Add(fullFolder);
 
             var groupTable = new Table();
             groupTable.Header.AddRange(filtered.Header);
@@ -281,10 +364,17 @@ internal static class Program
             {
                 // ⑥ 入荷予定ファイルにマージする
                 string planPath = Path.Combine(folder, s.PlanFileName);
+
+                // エラーのときに元に戻せるよう、この受信ファイルで初めて触る入荷予定ファイルは変更前を覚えておく
+                if (!changes.PlanOriginals.ContainsKey(planPath))
+                {
+                    changes.PlanOriginals[planPath] = File.Exists(planPath) ? ReadAllBytesShared(planPath) : null;
+                    changes.RunStateSnapshots[planPath] = runStates.TryGetValue(planPath, out var before) ? before.Clone() : null;
+                }
+
                 if (!runStates.TryGetValue(planPath, out var run))
                     runStates[planPath] = run = new PlanRunState();
                 var (added, updated) = MergeIntoPlan(planPath, part, s, enc, run);
-                _mergedInCurrentFile++;
                 Log($"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
 
                 // ⑦ マージに使った新しいファイルをオールドフォルダに移動する
@@ -293,7 +383,9 @@ internal static class Program
                     ? Path.Combine(s.OldFolder, Path.GetFileName(folder))
                     : Path.Combine(folder, s.OldFolder);
                 Directory.CreateDirectory(oldFolder);
-                File.Move(splitPath, UniquePath(Path.Combine(oldFolder, Path.GetFileName(splitPath))));
+                string movedTo = UniquePath(Path.Combine(oldFolder, Path.GetFileName(splitPath)));
+                File.Move(splitPath, movedTo);
+                changes.MovedSplitFiles.Add(movedTo);
             }
             catch
             {
@@ -468,10 +560,12 @@ internal static class Program
 
         // 状態の列（今回更新しなかった行に「完納」を入れる）が無ければ先頭の列に追加する
         string statusCol = s.StatusColumn;
+        bool statusInserted = false;
         if (plan.IndexOf(statusCol) < 0)
         {
             plan.Header.Insert(0, statusCol);
             foreach (var r in plan.Rows) r.Insert(0, "");
+            statusInserted = true;
         }
         int statusIdx = plan.IndexOf(statusCol);
 
@@ -566,7 +660,7 @@ internal static class Program
                 : s.CompletedText;
         }
 
-        WritePlanXlsx(planPath, plan, s, statusIdx);
+        WritePlanXlsx(planPath, plan, s, statusIdx, statusInserted);
         return (added, updated);
     }
 
@@ -627,13 +721,14 @@ internal static class Program
             var row = new List<string>(lastCol);
             for (int c = 1; c <= lastCol; c++)
                 row.Add(ws.Cell(r, c).GetFormattedString());
-            if (row.All(string.IsNullOrWhiteSpace)) continue;
+            if (row.All(string.IsNullOrWhiteSpace)) { table.BlankSheetRows.Add(r); continue; }
             table.Rows.Add(row);
         }
         return table;
     }
 
-    private static void WritePlanXlsx(string path, Table table, Settings s, int statusIdx)
+    /// <param name="statusInserted">状態の列を今回先頭に追加したか（既存ファイルなら列ごと挿入して書式もずらす）</param>
+    private static void WritePlanXlsx(string path, Table table, Settings s, int statusIdx, bool statusInserted)
     {
         string sheetName = s.PlanSheetName;
         // 既存ファイルがあれば開いて値だけ書き換える（列幅や色などの書式は残る）
@@ -644,7 +739,19 @@ internal static class Program
         int cols = table.Header.Count;
         int rows = table.Rows.Count + 1;
 
-        // 書き込む前の最終行（空行を詰めて書くので、元の最終行より下に古い行が残らないよう後で消す）
+        if (!isNew)
+        {
+            // 読み込むときに飛ばした空行を、シートからも行ごと削除する
+            // （詰めて書くだけだと、見出しより右の列に手で書いたメモがデータとずれるため）
+            foreach (int r in table.BlankSheetRows.OrderByDescending(r => r))
+                ws.Row(r).Delete();
+
+            // 状態の列を今回追加したときは、シートにも列ごと挿入する（列幅などの書式もデータと一緒にずらす）
+            if (statusInserted && statusIdx == 0)
+                ws.Column(1).InsertColumnsBefore(1);
+        }
+
+        // 書き込む前の最終行（元の最終行より下に古い行が残らないよう後で消す）
         int oldLastRow = isNew ? 0 : (ws.LastRowUsed()?.RowNumber() ?? 0);
 
         // 先頭の 0 が消えたり日付に化けたりしないよう、すべて文字列で書く
@@ -688,6 +795,15 @@ internal static class Program
         string tmp = path + ".tmp.xlsx";
         wb.SaveAs(tmp);
         File.Move(tmp, path, overwrite: true);
+    }
+
+    /// <summary>Excel で開いていても読めるように共有モードで全体を読む</summary>
+    private static byte[] ReadAllBytesShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var ms = new MemoryStream();
+        fs.CopyTo(ms);
+        return ms.ToArray();
     }
 
     private static XLWorkbook OpenWorkbook(string path)

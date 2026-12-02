@@ -218,6 +218,8 @@ function Read-PlanXlsx([string]$Path) {
         while ($cols.Count -gt 0 -and $cols[-1] -eq '') { $cols = @($cols[0..($cols.Count - 2)]) }
 
         $rows = New-Object System.Collections.ArrayList
+        $blankRows = New-Object System.Collections.Generic.List[int]   # 飛ばした空行のシート上の行番号
+        $lastDataRow = 1
         for ($r = 1; $r -lt $nRows; $r++) {
             $obj = [ordered]@{}
             $empty = $true
@@ -226,9 +228,12 @@ function Read-PlanXlsx([string]$Path) {
                 if ($s.Trim() -ne '') { $empty = $false }
                 $obj[$cols[$c]] = $s
             }
-            if (-not $empty) { [void]$rows.Add([pscustomobject]$obj) }
+            if ($empty) { $blankRows.Add($r + 1) }
+            else        { [void]$rows.Add([pscustomobject]$obj); $lastDataRow = $r + 1 }
         }
-        return @{ Cols = $cols; Rows = $rows }
+        # 最後のデータ行より下の空行（色だけ付いた行など）は、書き込み後の「古い行の削除」で消えるので除く
+        $blankRows = @($blankRows | Where-Object { $_ -lt $lastDataRow })
+        return @{ Cols = $cols; Rows = $rows; BlankRows = $blankRows }
     }
     finally {
         if ($wb) { $wb.Close($false) }
@@ -245,8 +250,10 @@ function ConvertTo-ExcelColor([string]$Html) {
            [Convert]::ToInt32($hex.Substring(4, 2), 16) * 65536
 }
 
-# $StatusCol: 状態の列名。行の背景色はこの列の値で決める
-function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol) {
+# $StatusCol     : 状態の列名。行の背景色はこの列の値で決める
+# $BlankRows     : 読み込むときに飛ばした空行のシート上の行番号
+# $StatusInserted: 状態の列を今回先頭に追加したか（既存ファイルなら列ごと挿入して書式もずらす）
+function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol, [int[]]$BlankRows, [bool]$StatusInserted) {
     $wb = $null; $ws = $null; $range = $null
     $isNew = -not (Test-Path -LiteralPath $Path)
     try {
@@ -260,7 +267,26 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol
             $ws = $wb.Worksheets.Item(1)
         }
 
-        # 書き込む前の最終行（空行を詰めて書くので、元の最終行より下に古い行が残らないよう後で消す）
+        if (-not $isNew) {
+            # 読み込むときに飛ばした空行を、シートからも行ごと削除する
+            # （詰めて書くだけだと、見出しより右の列に手で書いたメモがデータとずれるため）
+            # COM の呼び出し回数を減らすため、続いている行はまとめて、下から削除する
+            $sorted = @($BlankRows | Sort-Object -Descending)
+            $i = 0
+            while ($i -lt $sorted.Count) {
+                $bottom = $sorted[$i]; $top = $bottom
+                while ($i + 1 -lt $sorted.Count -and $sorted[$i + 1] -eq $top - 1) { $i++; $top = $sorted[$i] }
+                [void]$ws.Range("${top}:${bottom}").EntireRow.Delete()
+                $i++
+            }
+
+            # 状態の列を今回追加したときは、シートにも列ごと挿入する（列幅などの書式もデータと一緒にずらす）
+            if ($StatusInserted -and $Cols[0] -eq $StatusCol) {
+                [void]$ws.Range('A:A').EntireColumn.Insert()
+            }
+        }
+
+        # 書き込む前の最終行（元の最終行より下に古い行が残らないよう後で消す）
         $oldLastRow = 0
         if (-not $isNew) {
             $ur = $ws.UsedRange
@@ -377,6 +403,63 @@ function Backup-Plan([string]$PlanPath) {
     }
 }
 
+# Excel で開いていても読めるように共有モードで全体を読む
+function Read-AllBytesShared([string]$Path) {
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $ms = New-Object IO.MemoryStream
+        $fs.CopyTo($ms)
+        return ,$ms.ToArray()
+    }
+    finally { $fs.Dispose() }
+}
+
+# 実行中の状態（@{ Added; Updated }）の複製。$null なら $null
+function Copy-RunState($State) {
+    if ($null -eq $State) { return $null }
+    $a = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $u = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $a.UnionWith($State.Added); $u.UnionWith($State.Updated)
+    return @{ Added = $a; Updated = $u }
+}
+
+# 1つの受信ファイルで行った変更（$script:Changes）を元に戻す。全部戻せたら $true
+# 元に戻さないと、次の実行で取り込み直したときに、今回追加した行が「上書き」と判定されて「新規」が消える
+function Undo-FileChanges {
+    $ch = $script:Changes
+    $ok = $true
+    foreach ($plan in @($ch.Plans.Keys)) {
+        $original = $ch.Plans[$plan]
+        try {
+            if ($null -ne $original) {
+                $tmp = "$plan.rollback.tmp"
+                [IO.File]::WriteAllBytes($tmp, $original)
+                if ([IO.File]::Exists($plan)) { [IO.File]::Delete($plan) }
+                [IO.File]::Move($tmp, $plan)
+            }
+            elseif ([IO.File]::Exists($plan)) {
+                [IO.File]::Delete($plan)   # この受信ファイルで新しく作った入荷予定ファイル
+            }
+        }
+        catch {
+            $ok = $false
+            Write-Log "[エラー] 入荷予定ファイルを元に戻せませんでした: $plan ($($_.Exception.Message))"
+        }
+    }
+    foreach ($plan in @($ch.Snaps.Keys)) {
+        if ($null -eq $ch.Snaps[$plan]) { $script:RunStates.Remove($plan) }
+        else                            { $script:RunStates[$plan] = $ch.Snaps[$plan] }
+    }
+    foreach ($folder in $ch.Folders) { [void]$script:ProcessedFolders.Remove($folder) }
+    foreach ($moved in $ch.Moved) {
+        try { [IO.File]::Delete($moved) } catch { }   # 残っても取り込み直したときに _2 が付くだけ
+    }
+    if ($ok -and $ch.Plans.Count -gt 0) {
+        Write-Log "このファイルで変更した入荷予定ファイル $($ch.Plans.Count) 件を元に戻しました。次の実行で取り込み直します。"
+    }
+    return $ok
+}
+
 # フォルダ名の形式（例: '{order}：{name}'）から、フォルダ名に一致する正規表現を作る
 function Get-FolderNamePattern([string]$Format) {
     $p = [regex]::Escape($Format).Replace('\{order}', '(.+)').Replace('\{name}', '(.*)')
@@ -422,9 +505,11 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
     $csvPath = [IO.Path]::ChangeExtension($PlanPath, '.csv')
     $planRows = New-Object System.Collections.ArrayList
 
+    $blankRows = @()
     if (Test-Path -LiteralPath $PlanPath) {
         $plan = Read-PlanXlsx $PlanPath
         $planCols = @($plan.Cols)
+        $blankRows = @($plan.BlankRows)
         foreach ($r in $plan.Rows) { [void]$planRows.Add($r) }
         Backup-Plan $PlanPath
     }
@@ -451,7 +536,9 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
 
     # 状態の列が無ければ先頭の列に追加する
     $statusCol = $Config.StatusColumn
+    $statusInserted = $false
     if ($planCols -notcontains $statusCol) {
+        $statusInserted = $true
         $planCols = @($statusCol) + $planCols
         foreach ($r in $planRows) { $r | Add-Member -NotePropertyName $statusCol -NotePropertyValue '' -Force }
     }
@@ -525,7 +612,7 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
         else                               { $planRows[$i].$statusCol = $Config.CompletedText }
     }
 
-    Save-PlanXlsx $PlanPath $planCols $planRows $statusCol
+    Save-PlanXlsx $PlanPath $planCols $planRows $statusCol $blankRows $statusInserted
     return @($added, $updated)
 }
 
@@ -587,7 +674,8 @@ function Invoke-OneExcel([string]$ExcelPath) {
         # ⑤ オーダー別フォルダ（オーダー番号：オーダー名）に移動する
         $folder = Get-OrderFolder $order $name
         if (-not $folder) { continue }
-        [void]$script:ProcessedFolders.Add([IO.Path]::GetFullPath($folder).TrimEnd('\', '/'))
+        $fullFolder = [IO.Path]::GetFullPath($folder).TrimEnd('\', '/')
+        if ($script:ProcessedFolders.Add($fullFolder)) { $script:Changes.Folders.Add($fullFolder) }
 
         # ② 必要な列だけに加工する
         $part = @($g.Group | Select-Object -Property $Config.OutputColumns)
@@ -598,6 +686,14 @@ function Invoke-OneExcel([string]$ExcelPath) {
         try {
             # ⑥ マージ
             $planPath = Join-Path $folder $Config.PlanFileName
+
+            # エラーのときに元に戻せるよう、この受信ファイルで初めて触る入荷予定ファイルは変更前を覚えておく
+            if (-not $script:Changes.Plans.ContainsKey($planPath)) {
+                $script:Changes.Plans[$planPath] = if ([IO.File]::Exists($planPath)) { ,(Read-AllBytesShared $planPath) } else { $null }
+                $before = if ($script:RunStates.ContainsKey($planPath)) { $script:RunStates[$planPath] } else { $null }
+                $script:Changes.Snaps[$planPath] = Copy-RunState $before
+            }
+
             if (-not $script:RunStates.ContainsKey($planPath)) {
                 $script:RunStates[$planPath] = @{
                     Added   = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -605,7 +701,6 @@ function Invoke-OneExcel([string]$ExcelPath) {
                 }
             }
             $result = Merge-Plan $planPath $part $script:RunStates[$planPath]
-            $script:MergedInFile++
             Write-Log ("  オーダー {0}: 追加 {1} 行 / 上書き {2} 行" -f $order, $result[0], $result[1])
 
             # ⑦ マージに使った新しいファイルをオールドフォルダに移動する
@@ -616,7 +711,9 @@ function Invoke-OneExcel([string]$ExcelPath) {
                 $oldFolder = Join-Path $folder $Config.OldFolder
             }
             [void][IO.Directory]::CreateDirectory($oldFolder)
-            [IO.File]::Move($splitPath, (Get-UniquePath (Join-Path $oldFolder ([IO.Path]::GetFileName($splitPath)))))
+            $movedTo = Get-UniquePath (Join-Path $oldFolder ([IO.Path]::GetFileName($splitPath)))
+            [IO.File]::Move($splitPath, $movedTo)
+            $script:Changes.Moved.Add($movedTo)
         }
         catch {
             # 途中で失敗したら、オーダーフォルダに分割ファイルを残さない
@@ -753,7 +850,7 @@ function Assert-Config([bool]$Ok, [string]$Message) { if (-not $Ok) { $configErr
 Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.InputFolder)) 'InputFolder が空です。'
 Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.ProcessedFolder)) 'ProcessedFolder が空です。受信ファイルを処理済フォルダへ移動しないと、次の実行で同じファイルを取り込み直して「新規」が消えるため、必ず指定してください。'
 if ($Config.InputFolder -and $Config.ProcessedFolder) {
-    Assert-Config ($Config.InputFolder.TrimEnd('', '/') -ne $Config.ProcessedFolder.TrimEnd('', '/')) 'ProcessedFolder が InputFolder と同じです。別のフォルダを指定してください。'
+    Assert-Config ($Config.InputFolder.TrimEnd('\', '/') -ne $Config.ProcessedFolder.TrimEnd('\', '/')) 'ProcessedFolder が InputFolder と同じです。別のフォルダを指定してください。'
 }
 Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.OrderRootFolder)) 'OrderRootFolder が空です。'
 Assert-Config ($Config.HeaderRow -ge 1) 'HeaderRow は 1 以上にしてください。'
@@ -800,6 +897,19 @@ if ($configErrors.Count -gt 0) {
 }
 
 # ---------------------------------------------------------------------
+# 同時に2つ動くと、同じ入荷予定ファイルを同時に書き換えて壊すおそれがあるので、ロックを取る
+# （ロックファイルは開いている間だけ有効。プロセスが落ちても OS が解放する）
+# ---------------------------------------------------------------------
+try {
+    $script:RunLock = [IO.File]::Open((Join-Path $LogFolder 'ArrivalPlanMerger.lock'),
+        [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+}
+catch {
+    Write-Log '[エラー] 別の ArrivalPlanMerger が実行中のため、何もせずに終了します。'
+    exit 3
+}
+
+# ---------------------------------------------------------------------
 # 受信ファイルの一覧（フォルダ名・ファイル名に [ ] があってもよいよう -LiteralPath を使う）
 # ---------------------------------------------------------------------
 $files = @(Get-ChildItem -LiteralPath $Config.InputFolder -Filter '*.xlsx' -File |
@@ -820,7 +930,13 @@ $script:RunStates = @{}
 Start-Excel
 try {
 foreach ($f in $files) {
-    $script:MergedInFile = 0   # この受信ファイルで、入荷予定ファイルへのマージが終わったオーダーの数
+    # この受信ファイルで行った変更（途中でエラーになったら元に戻す）
+    $script:Changes = @{
+        Plans   = @{}   # 入荷予定ファイル → 変更前の中身（無かったときは $null）
+        Snaps   = @{}   # 入荷予定ファイル → 処理前の実行中の状態（無かったときは $null）
+        Folders = New-Object System.Collections.Generic.List[string]   # 今回分割ファイルを作ったフォルダに加えたもの
+        Moved   = New-Object System.Collections.Generic.List[string]   # old フォルダへ移動した分割CSV
+    }
     try {
         Invoke-OneExcel $f.FullName
 
@@ -832,10 +948,13 @@ foreach ($f in $files) {
     catch {
         $errors++
         Write-Log "[エラー] $($f.Name): $($_.Exception.Message)"
-        # 途中までマージしたファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
-        # そのとき、今回追加した行は「上書き」と判定されて「新規」が消える
-        if ($script:MergedInFile -gt 0) {
-            Write-Log "[警告] $($f.Name) は $($script:MergedInFile) 件のオーダーをマージ済みです。次の実行で取り込み直すと、それらのオーダーで今回追加した行の「新規」が消えることがあります。"
+        # このファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
+        # 途中までマージしていると、そのとき今回追加した行が「上書き」と判定されて「新規」が消えるので、元に戻す
+        $ch = $script:Changes
+        if ($ch.Plans.Count -gt 0 -or $ch.Folders.Count -gt 0 -or $ch.Moved.Count -gt 0) {
+            if (-not (Undo-FileChanges)) {
+                Write-Log "[警告] $($f.Name) の変更を一部元に戻せませんでした。次の実行で取り込み直すと、上のオーダーで今回追加した行の「新規」が消えることがあります。"
+            }
         }
     }
 }
@@ -858,6 +977,7 @@ if ($Config.CompleteMissingOrders) {
 }
 finally {
     Stop-Excel
+    $script:RunLock.Dispose()
 }
 
 $summary = "完了: {0} 件成功 / {1} 件失敗" -f ($files.Count - $errors), $errors

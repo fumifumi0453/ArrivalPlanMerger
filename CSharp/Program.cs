@@ -35,7 +35,7 @@ public sealed class Settings
     /// <summary>今回の実行で分割ファイルが作られなかったオーダーのフォルダ名の前に、完納の印を付けるか</summary>
     public bool CompleteMissingOrders { get; set; } = true;
     /// <summary>完納にしたフォルダ名の前に付ける文字</summary>
-    public string CompletedFolderPrefix { get; set; } = "完納_";
+    public string CompletedFolderPrefix { get; set; } = "【完納】";
     /// <summary>分割CSVのファイル名。{order} と {timestamp} が使える</summary>
     public string SplitFileNameFormat { get; set; } = "{order}_{timestamp}.csv";
     /// <summary>マージに使った分割CSVの移動先。フォルダ名だけなら各オーダーフォルダの中、パス指定ならカレントフォルダ基準</summary>

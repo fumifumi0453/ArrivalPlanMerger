@@ -53,7 +53,7 @@ $Config = @{
     # 今回分割ファイルが作られなかったオーダーは、フォルダ名の前に CompletedFolderPrefix を付ける（中のファイルは操作しない）
     # 完納になったオーダーがまた来たら、印を外して使う
     CompleteMissingOrders = $true
-    CompletedFolderPrefix = '完納_'
+    CompletedFolderPrefix = '【完納】'
     # マージに使った分割CSVの移動先（相対パスなら各オーダーフォルダの中）
     OldFolder        = 'old'
 

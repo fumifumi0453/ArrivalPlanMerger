@@ -74,8 +74,10 @@ $Config = @{
     # 同じ行とみなす列（@() なら全列一致で判定）
     KeyColumns       = @('オーダー番号', '品番')
 
-    # マージ前に入荷予定ファイルの .bak を作るか
-    BackupPlanFile   = $true
+    # 入荷予定ファイルのバックアップ。各オーダーフォルダの backup に日時付きで保存し、
+    # 新しい方から BackupGenerations 世代だけ残す（0 ならバックアップしない）
+    BackupGenerations = 10
+    BackupFolder      = 'backup'
 
     # ログの保存日数（これより古いログは削除。0 なら削除しない）
     LogRetentionDays = 30
@@ -164,7 +166,7 @@ function Convert-ExcelToCsv([string]$ExcelPath, [string]$CsvPath) {
 
         # 見出しより上の行を削除（メモリ上だけ）
         if ($Config.HeaderRow -gt 1) {
-            $ws.Rows("1:$($Config.HeaderRow - 1)").Delete() | Out-Null
+            [void]$ws.Range("1:$($Config.HeaderRow - 1)").EntireRow.Delete()
         }
 
         # 6 = xlCSV（日本語環境では Shift_JIS、表示されている書式のまま出力される）
@@ -252,6 +254,14 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [hashtable]$RowSta
             $ws = $wb.Worksheets.Item(1)
         }
 
+        # 書き込む前の最終行（空行を詰めて書くので、元の最終行より下に古い行が残らないよう後で消す）
+        $oldLastRow = 0
+        if (-not $isNew) {
+            $ur = $ws.UsedRange
+            $oldLastRow = $ur.Row + $ur.Rows.Count - 1
+            Release-Com $ur
+        }
+
         $rowList = @($Rows)
         $n = $rowList.Count + 1
         $arr = New-Object 'object[,]' $n, $Cols.Count
@@ -264,6 +274,11 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [hashtable]$RowSta
         # 先頭の 0 が消えたり日付に化けたりしないよう、すべて文字列で書く
         $range.NumberFormat = '@'
         $range.Value2 = $arr
+
+        # 書き込んだ範囲より下に残っている古い行を削除する
+        if ($oldLastRow -gt $n) {
+            [void]$ws.Range("$($n + 1):$oldLastRow").EntireRow.Delete()
+        }
 
         # 行の背景色: 追加した行 = 黄色 / 上書きした行 = 色なし / 更新しなかった行 = グレー
         # COM の呼び出し回数を減らすため、同じ状態が続く行はまとめて塗る
@@ -320,6 +335,44 @@ function Save-Csv($Rows, [string[]]$Columns, [string]$Path) {
     Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 
+# 同じ名前のファイルがあれば _2, _3 … を付けた名前を返す
+function Get-UniquePath([string]$Path) {
+    if (-not [IO.File]::Exists($Path)) { return $Path }
+    $dir  = [IO.Path]::GetDirectoryName($Path)
+    $name = [IO.Path]::GetFileNameWithoutExtension($Path)
+    $ext  = [IO.Path]::GetExtension($Path)
+    for ($i = 2; ; $i++) {
+        $p = Join-Path $dir ("{0}_{1}{2}" -f $name, $i, $ext)
+        if (-not [IO.File]::Exists($p)) { return $p }
+    }
+}
+
+# 入荷予定ファイルを日時付きでバックアップし、古いものは世代数を超えた分を削除する
+function Backup-Plan([string]$PlanPath) {
+    if ($Config.BackupGenerations -le 0) { return }
+
+    $dir = Join-Path ([IO.Path]::GetDirectoryName($PlanPath)) $Config.BackupFolder
+    [void][IO.Directory]::CreateDirectory($dir)
+    $base = [IO.Path]::GetFileNameWithoutExtension($PlanPath)
+    $ext  = [IO.Path]::GetExtension($PlanPath)
+    $dest = Get-UniquePath (Join-Path $dir ("{0}_{1}{2}" -f $base, (Get-Date -Format 'yyyyMMdd_HHmmss'), $ext))
+    [IO.File]::Copy($PlanPath, $dest)
+
+    # ファイル名の日時順で新しいものから世代数だけ残す
+    $olds = @([IO.Directory]::GetFiles($dir, "${base}_*$ext") |
+              Sort-Object { [IO.Path]::GetFileName($_) } -Descending -CaseSensitive |
+              Select-Object -Skip $Config.BackupGenerations)
+    foreach ($o in $olds) {
+        try { [IO.File]::Delete($o) } catch { }   # 消せないものは次回に回す
+    }
+}
+
+# フォルダ名の形式（例: '[{order}]{name}'）から、フォルダ名に一致する正規表現を作る
+function Get-FolderNamePattern([string]$Format) {
+    $p = [regex]::Escape($Format).Replace('\{order}', '(.+)').Replace('\{name}', '(.*)')
+    return New-Object regex ('^' + $p + '$'), ([Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
 # 入荷予定ファイルの見出し（行が0件でも取れるように1行目から読む）
 function Get-CsvHeader([string]$Path) {
     $first = Get-Content -LiteralPath $Path -Encoding $CsvEncoding -TotalCount 1
@@ -353,7 +406,9 @@ function Get-RowKey($Row, [string[]]$KeyCols) {
 # ---------------------------------------------------------------------
 # ⑥ マージ
 # ---------------------------------------------------------------------
-function Merge-Plan([string]$PlanPath, $NewRows) {
+# $Run: この実行の中で、この入荷予定ファイルに追加・上書きした行のキー（@{ Added = HashSet; Updated = HashSet }）
+#       同じオーダーが複数のExcelに載っていても、先に取り込んだ行を完納にしないために使う
+function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
     $csvPath = [IO.Path]::ChangeExtension($PlanPath, '.csv')
     $planRows = New-Object System.Collections.ArrayList
 
@@ -361,7 +416,7 @@ function Merge-Plan([string]$PlanPath, $NewRows) {
         $plan = Read-PlanXlsx $PlanPath
         $planCols = @($plan.Cols)
         foreach ($r in $plan.Rows) { [void]$planRows.Add($r) }
-        if ($Config.BackupPlanFile) { Copy-Item -LiteralPath $PlanPath -Destination "$PlanPath.bak" -Force }
+        Backup-Plan $PlanPath
     }
     elseif (Test-Path -LiteralPath $csvPath) {
         # 以前の CSV 版の入荷予定ファイルがあれば、その内容を引き継いで Excel にする
@@ -399,28 +454,39 @@ function Merge-Plan([string]$PlanPath, $NewRows) {
     # 取り込む列（入荷予定ファイルにあって、新しいファイルにもある列。最終更新日・状態は除く）
     $copyCols = @($planCols | Where-Object { $_ -ne $lastCol -and $_ -ne $statusCol -and $Config.OutputColumns -contains $_ })
 
-    $keyCols = if (@($Config.KeyColumns).Count -gt 0) { $Config.KeyColumns }
-               else { @($planCols | Where-Object { $_ -ne $lastCol -and $_ -ne $statusCol }) }
+    # キー列。KeyColumns が空なら、入荷予定ファイルと新しいファイルの両方にある列すべて
+    $keyCols = @(if (@($Config.KeyColumns).Count -gt 0) { $Config.KeyColumns } else { $copyCols })
+    if ($keyCols.Count -eq 0) { throw "入荷予定ファイルと新しいファイルに共通の列がありません: $PlanPath" }
     foreach ($k in $keyCols) {
         if ($planCols -notcontains $k) { throw "入荷予定ファイルにキー列「$k」がありません: $PlanPath" }
     }
 
-    # 既存行のキー → 行番号（PowerShell のハッシュテーブルは大文字・小文字を区別しない）
+    # 既存行のキー → 行番号の一覧（同じキーの行が複数あれば全部。ハッシュテーブルは大文字・小文字を区別しない）
     $index = @{}
-    for ($i = 0; $i -lt $planRows.Count; $i++) { $index[(Get-RowKey $planRows[$i] $keyCols)] = $i }
+    for ($i = 0; $i -lt $planRows.Count; $i++) {
+        $k = Get-RowKey $planRows[$i] $keyCols
+        if (-not $index.ContainsKey($k)) { $index[$k] = New-Object System.Collections.Generic.List[int] }
+        $index[$k].Add($i)
+    }
+    $dupKeys = @($index.Values | Where-Object { $_.Count -gt 1 }).Count
+    if ($dupKeys -gt 0) {
+        Write-Log "  [警告] 入荷予定ファイルに同じキーの行があります（$dupKeys 件）。同じキーの行はすべて上書きします: $PlanPath"
+    }
 
     $now = Get-Date -Format $Config.LastUpdatedFormat
-    $rowState = @{}   # 行番号 → 'added' / 'updated'
     $added = 0; $updated = 0
     foreach ($n in $NewRows) {
         $key = Get-RowKey $n $keyCols
 
         if ($index.ContainsKey($key)) {
             # 内容が同じでも上書きし、最終更新日を更新する（新しいファイルに無い列は元の値を残す）
-            $old = $planRows[$index[$key]]
-            foreach ($c in $copyCols) { $old.$c = $n.$c }
-            $old.$lastCol = $now
-            $rowState[$index[$key]] = 'updated'
+            foreach ($t in $index[$key]) {
+                $old = $planRows[$t]
+                foreach ($c in $copyCols) { $old.$c = $n.$c }
+                $old.$lastCol = $now
+            }
+            # 同じ実行の中で先に追加した行は「追加」のまま（黄色を消さない）
+            if (-not $Run.Added.Contains($key)) { [void]$Run.Updated.Add($key) }
             $updated++
         }
         else {
@@ -430,10 +496,20 @@ function Merge-Plan([string]$PlanPath, $NewRows) {
                 $obj[$c] = if ($copyCols -contains $c) { $n.$c } else { '' }
             }
             $obj[$lastCol] = $now
-            $index[$key] = $planRows.Add([pscustomobject]$obj)
-            $rowState[$index[$key]] = 'added'
+            $pos = $planRows.Add([pscustomobject]$obj)
+            $index[$key] = New-Object System.Collections.Generic.List[int]
+            $index[$key].Add($pos)
+            [void]$Run.Added.Add($key)
             $added++
         }
+    }
+
+    # この実行の中で追加・上書きした行（先に取り込んだ別のExcelの分も含む）
+    $rowState = @{}   # 行番号 → 'added' / 'updated'
+    for ($i = 0; $i -lt $planRows.Count; $i++) {
+        $k = Get-RowKey $planRows[$i] $keyCols
+        if ($Run.Added.Contains($k))       { $rowState[$i] = 'added' }
+        elseif ($Run.Updated.Contains($k)) { $rowState[$i] = 'updated' }
     }
 
     # 今回更新しなかった行は「完納」、更新した行は空にする
@@ -509,22 +585,35 @@ function Invoke-OneExcel([string]$ExcelPath) {
         $part = @($g.Group | Select-Object -Property $Config.OutputColumns)
 
         $splitName = "{0}_{1}.csv" -f (Get-SafeName $order), $timestamp
-        $splitPath = Join-Path $folder $splitName
+        $splitPath = Get-UniquePath (Join-Path $folder $splitName)
         Save-Csv $part $Config.OutputColumns $splitPath
+        try {
+            # ⑥ マージ
+            $planPath = Join-Path $folder $Config.PlanFileName
+            if (-not $script:RunStates.ContainsKey($planPath)) {
+                $script:RunStates[$planPath] = @{
+                    Added   = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                    Updated = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                }
+            }
+            $result = Merge-Plan $planPath $part $script:RunStates[$planPath]
+            Write-Log ("  オーダー {0}: 追加 {1} 行 / 上書き {2} 行" -f $order, $result[0], $result[1])
 
-        # ⑥ マージ
-        $planPath = Join-Path $folder $Config.PlanFileName
-        $result = Merge-Plan $planPath $part
-        Write-Log ("  オーダー {0}: 追加 {1} 行 / 上書き {2} 行" -f $order, $result[0], $result[1])
-
-        # ⑦ マージに使った新しいファイルをオールドフォルダに移動する
-        if ([IO.Path]::IsPathRooted($Config.OldFolder)) {
-            $oldFolder = Join-Path $Config.OldFolder (Split-Path $folder -Leaf)
-        } else {
-            $oldFolder = Join-Path $folder $Config.OldFolder
+            # ⑦ マージに使った新しいファイルをオールドフォルダに移動する
+            #    （同じ名前のファイルがあれば _2, _3 … を付けて、上書きしない）
+            if ([IO.Path]::IsPathRooted($Config.OldFolder)) {
+                $oldFolder = Join-Path $Config.OldFolder ([IO.Path]::GetFileName($folder))
+            } else {
+                $oldFolder = Join-Path $folder $Config.OldFolder
+            }
+            [void][IO.Directory]::CreateDirectory($oldFolder)
+            [IO.File]::Move($splitPath, (Get-UniquePath (Join-Path $oldFolder ([IO.Path]::GetFileName($splitPath)))))
         }
-        [void][IO.Directory]::CreateDirectory($oldFolder)
-        Move-Item -LiteralPath $splitPath -Destination (Join-Path $oldFolder $splitName) -Force
+        catch {
+            # 途中で失敗したら、オーダーフォルダに分割ファイルを残さない
+            try { if ([IO.File]::Exists($splitPath)) { [IO.File]::Delete($splitPath) } } catch { }
+            throw
+        }
     }
 }
 
@@ -601,20 +690,27 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
 # ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に「完納」を付ける
 #    （フォルダの中のファイルは操作しない）
 # ---------------------------------------------------------------------
+# 戻り値: フォルダ名を変更できなかった件数
 function Complete-MissingOrders {
-    if (-not [IO.Directory]::Exists($Config.OrderRootFolder)) { return }
+    if (-not [IO.Directory]::Exists($Config.OrderRootFolder)) { return 0 }
+
+    # オーダーフォルダの形式（既定なら「[番号]名前」）に合うフォルダだけを対象にする
+    # 作業用など、オーダー以外のフォルダには完納の印を付けない
+    $pattern = Get-FolderNamePattern $Config.OrderFolderNameFormat
 
     $prefix = $Config.CompletedFolderPrefix
-    $count = 0
+    $count = 0; $failed = 0
     foreach ($folder in @([IO.Directory]::GetDirectories($Config.OrderRootFolder) | Sort-Object)) {
         if ($script:ProcessedFolders.Contains([IO.Path]::GetFullPath($folder).TrimEnd('\', '/'))) { continue }
 
         $name = [IO.Path]::GetFileName($folder)
         if ($name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }   # 完納済み
+        if (-not $pattern.IsMatch($name)) { continue }                                     # オーダーフォルダではない
 
         $dest = Join-Path $Config.OrderRootFolder ($prefix + $name)
         if ([IO.Directory]::Exists($dest)) {
-            Write-Log "[警告] 同じ名前のフォルダがあるため完納にできません: $([IO.Path]::GetFileName($dest))"
+            $failed++
+            Write-Log "[エラー] 同じ名前のフォルダがあるため完納にできません: $([IO.Path]::GetFileName($dest))"
             continue
         }
         try {
@@ -624,10 +720,14 @@ function Complete-MissingOrders {
         }
         catch {
             # 中のファイルを開いているなどでフォルダ名を変えられないとき
+            $failed++
             Write-Log "[エラー] フォルダ名を変更できないため完納にできません: $name ($($_.Exception.Message))"
         }
     }
-    Write-Log "分割ファイルが無かったオーダーの完納処理: $count 件"
+    $msg = "分割ファイルが無かったオーダーの完納処理: $count 件"
+    if ($failed -gt 0) { $msg += "（失敗 $failed 件）" }
+    Write-Log $msg
+    return $failed
 }
 
 # =====================================================================
@@ -642,9 +742,19 @@ if ($files.Count -eq 0) {
     exit 0
 }
 
+# キー列が新しいファイルに無いと、全行が同じキーになってしまうので止める
+$notInOutput = @($Config.KeyColumns | Where-Object { $Config.OutputColumns -notcontains $_ })
+if ($notInOutput.Count -gt 0) {
+    Write-Log ('[致命的エラー] KeyColumns の列が OutputColumns にありません: ' + ($notInOutput -join ', '))
+    exit 2
+}
+
 $errors = 0
+$completeErrors = 0
 # 今回分割ファイルを作ったオーダー別フォルダ
 $script:ProcessedFolders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+# 入荷予定ファイルごとの、今回の実行で追加・上書きした行
+$script:RunStates = @{}
 Start-Excel
 try {
 foreach ($f in $files) {
@@ -663,16 +773,27 @@ foreach ($f in $files) {
     }
 }
 
-# ⑧ 分割ファイルが作られなかったオーダーは、入荷予定ファイルをすべて完納にする
-#    （エラーがあったときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない）
+# ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に完納の印を付ける
+#    次のときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない
+#    ・エラーがあった
+#    ・分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など）
 if ($Config.CompleteMissingOrders) {
-    if ($errors -gt 0) { Write-Log '[警告] エラーがあったため、分割ファイルが無かったオーダーの完納処理は行いません。' }
-    else               { Complete-MissingOrders }
+    if ($errors -gt 0) {
+        Write-Log '[警告] エラーがあったため、分割ファイルが無かったオーダーの完納処理は行いません。'
+    }
+    elseif ($script:ProcessedFolders.Count -eq 0) {
+        Write-Log '[警告] 分割ファイルが1件も作られなかったため、完納処理は行いません。受信ファイルの中身と抽出条件を確認してください。'
+    }
+    else {
+        $completeErrors = Complete-MissingOrders
+    }
 }
 }
 finally {
     Stop-Excel
 }
 
-Write-Log ("完了: {0} 件成功 / {1} 件失敗" -f ($files.Count - $errors), $errors)
-if ($errors -gt 0) { exit 1 } else { exit 0 }
+$summary = "完了: {0} 件成功 / {1} 件失敗" -f ($files.Count - $errors), $errors
+if ($completeErrors -gt 0) { $summary += " / 完納処理の失敗 $completeErrors 件" }
+Write-Log $summary
+if ($errors -gt 0 -or $completeErrors -gt 0) { exit 1 } else { exit 0 }

@@ -45,11 +45,13 @@
 
   // マージに使った分割CSVの移動先
   //   "old"      → 各オーダーフォルダの中の old
-  //   ".\\old"   → カレントフォルダの old\オーダー番号
+  //   ".\\old"   → カレントフォルダの old\オーダーフォルダ名
   "OldFolder": "old",
 
   "CsvEncoding": "shift_jis",
-  "BackupPlanFile": true,
+  // 入荷予定ファイルのバックアップ。各オーダーフォルダの backup に日時付きで保存し、新しい方から BackupGenerations 世代だけ残す（0 ならバックアップしない）
+  "BackupGenerations": 10,
+  "BackupFolder": "backup",
 
   // ログの保存日数（古いログは削除。0 なら削除しない）と、1ファイルの上限サイズ(KB)
   "LogRetentionDays": 30,

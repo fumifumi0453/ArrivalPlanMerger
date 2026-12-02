@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ClosedXML.Excel;
 
 namespace ArrivalPlanMerger;
@@ -67,8 +68,10 @@ public sealed class Settings
     /// <summary>1ファイルあたりのログの上限サイズ(KB)。超えたら _1, _2 … に切り替える（0 なら無制限）</summary>
     public int LogMaxSizeKB { get; set; } = 1024;
 
-    /// <summary>マージ前に入荷予定ファイルの .bak を作るか</summary>
-    public bool BackupPlanFile { get; set; } = true;
+    /// <summary>入荷予定ファイルのバックアップを残す世代数（0 ならバックアップしない）</summary>
+    public int BackupGenerations { get; set; } = 10;
+    /// <summary>バックアップの保存先（各オーダーフォルダの中のフォルダ名）</summary>
+    public string BackupFolder { get; set; } = "backup";
 }
 
 /// <summary>行の抽出条件</summary>
@@ -103,6 +106,13 @@ public sealed class RowFilter
             _ => throw new InvalidOperationException($"RowFilters の Operator「{Operator}」は使えません。"),
         };
     }
+}
+
+/// <summary>1回の実行の中で、入荷予定ファイルごとに追加・上書きした行のキー</summary>
+public sealed class PlanRunState
+{
+    public HashSet<string> Added { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> Updated { get; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>見出し付きの表データ</summary>
@@ -154,11 +164,14 @@ internal static class Program
             int errorCount = 0;
             // 今回分割ファイルを作ったオーダー別フォルダ
             var processedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // 入荷予定ファイルごとの、今回の実行で追加・上書きした行
+            // （同じオーダーが複数のExcelに載っていても、先に取り込んだ行を完納にしないため）
+            var runStates = new Dictionary<string, PlanRunState>(StringComparer.OrdinalIgnoreCase);
             foreach (var file in excelFiles)
             {
                 try
                 {
-                    ProcessExcel(file, settings, encoding, processedFolders);
+                    ProcessExcel(file, settings, encoding, processedFolders, runStates);
                     MoveToProcessed(file, settings);
                 }
                 catch (Exception ex)
@@ -168,18 +181,24 @@ internal static class Program
                 }
             }
 
-            // ⑧ 分割ファイルが作られなかったオーダーは、入荷予定ファイルをすべて完納にする
-            //    （エラーがあったときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない）
+            // ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に完納の印を付ける
+            //    次のときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない
+            //    ・エラーがあった
+            //    ・分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など）
+            int completeErrors = 0;
             if (settings.CompleteMissingOrders)
             {
                 if (errorCount > 0)
                     Log("[警告] エラーがあったため、分割ファイルが無かったオーダーの完納処理は行いません。");
+                else if (processedFolders.Count == 0)
+                    Log("[警告] 分割ファイルが1件も作られなかったため、完納処理は行いません。受信ファイルの中身と抽出条件を確認してください。");
                 else
-                    CompleteMissingOrders(settings, processedFolders);
+                    completeErrors = CompleteMissingOrders(settings, processedFolders);
             }
 
-            Log($"完了: {excelFiles.Count - errorCount} 件成功 / {errorCount} 件失敗");
-            return errorCount == 0 ? 0 : 1;
+            Log($"完了: {excelFiles.Count - errorCount} 件成功 / {errorCount} 件失敗"
+                + (completeErrors > 0 ? $" / 完納処理の失敗 {completeErrors} 件" : ""));
+            return errorCount == 0 && completeErrors == 0 ? 0 : 1;
         }
         catch (Exception ex)
         {
@@ -195,7 +214,8 @@ internal static class Program
     // ---------------------------------------------------------------
     // 1ファイル分の処理
     // ---------------------------------------------------------------
-    private static void ProcessExcel(string excelPath, Settings s, Encoding enc, HashSet<string> processedFolders)
+    private static void ProcessExcel(string excelPath, Settings s, Encoding enc, HashSet<string> processedFolders,
+                                     Dictionary<string, PlanRunState> runStates)
     {
         Log($"--- {Path.GetFileName(excelPath)} ---");
 
@@ -244,20 +264,31 @@ internal static class Program
             string splitName = s.SplitFileNameFormat
                 .Replace("{order}", SanitizeFileName(order))
                 .Replace("{timestamp}", timestamp);
-            string splitPath = Path.Combine(folder, splitName);
+            string splitPath = UniquePath(Path.Combine(folder, splitName));
             WriteCsv(splitPath, part, enc);
+            try
+            {
+                // ⑥ 入荷予定ファイルにマージする
+                string planPath = Path.Combine(folder, s.PlanFileName);
+                if (!runStates.TryGetValue(planPath, out var run))
+                    runStates[planPath] = run = new PlanRunState();
+                var (added, updated) = MergeIntoPlan(planPath, part, s, enc, run);
+                Log($"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
 
-            // ⑥ 入荷予定ファイルにマージする
-            string planPath = Path.Combine(folder, s.PlanFileName);
-            var (added, updated) = MergeIntoPlan(planPath, part, s, enc);
-            Log($"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
-
-            // ⑦ マージに使った新しいファイルをオールドフォルダに移動する
-            string oldFolder = Path.IsPathRooted(s.OldFolder)
-                ? Path.Combine(s.OldFolder, Path.GetFileName(folder))
-                : Path.Combine(folder, s.OldFolder);
-            Directory.CreateDirectory(oldFolder);
-            File.Move(splitPath, Path.Combine(oldFolder, splitName), overwrite: true);
+                // ⑦ マージに使った新しいファイルをオールドフォルダに移動する
+                //    （同じ名前のファイルがあれば _2, _3 … を付けて、上書きしない）
+                string oldFolder = Path.IsPathRooted(s.OldFolder)
+                    ? Path.Combine(s.OldFolder, Path.GetFileName(folder))
+                    : Path.Combine(folder, s.OldFolder);
+                Directory.CreateDirectory(oldFolder);
+                File.Move(splitPath, UniquePath(Path.Combine(oldFolder, Path.GetFileName(splitPath))));
+            }
+            catch
+            {
+                // 途中で失敗したら、オーダーフォルダに分割ファイルを残さない
+                try { if (File.Exists(splitPath)) File.Delete(splitPath); } catch { }
+                throw;
+            }
         }
     }
 
@@ -341,22 +372,29 @@ internal static class Program
     // ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に「完納」を付ける
     //    （フォルダの中のファイルは操作しない）
     // ---------------------------------------------------------------
-    private static void CompleteMissingOrders(Settings s, HashSet<string> processedFolders)
+    /// <returns>フォルダ名を変更できなかった件数</returns>
+    private static int CompleteMissingOrders(Settings s, HashSet<string> processedFolders)
     {
-        if (!Directory.Exists(s.OrderRootFolder)) return;
+        if (!Directory.Exists(s.OrderRootFolder)) return 0;
 
-        int count = 0;
+        // オーダーフォルダの形式（既定なら「[番号]名前」）に合うフォルダだけを対象にする
+        // 作業用など、オーダー以外のフォルダには完納の印を付けない
+        var pattern = FolderNamePattern(s.OrderFolderNameFormat);
+
+        int count = 0, failed = 0;
         foreach (var folder in Directory.GetDirectories(s.OrderRootFolder).OrderBy(d => d))
         {
             if (processedFolders.Contains(Path.GetFullPath(folder).TrimEnd('\\', '/'))) continue;
 
             string name = Path.GetFileName(folder);
             if (name.StartsWith(s.CompletedFolderPrefix, StringComparison.OrdinalIgnoreCase)) continue; // 完納済み
+            if (!pattern.IsMatch(name)) continue;                                                     // オーダーフォルダではない
 
             string dest = Path.Combine(s.OrderRootFolder, s.CompletedFolderPrefix + name);
             if (Directory.Exists(dest))
             {
-                Log($"[警告] 同じ名前のフォルダがあるため完納にできません: {Path.GetFileName(dest)}");
+                failed++;
+                Log($"[エラー] 同じ名前のフォルダがあるため完納にできません: {Path.GetFileName(dest)}");
                 continue;
             }
             try
@@ -368,24 +406,35 @@ internal static class Program
             catch (Exception ex)
             {
                 // 中のファイルを開いているなどでフォルダ名を変えられないとき
+                failed++;
                 Log($"[エラー] フォルダ名を変更できないため完納にできません: {name} ({ex.Message})");
             }
         }
-        Log($"分割ファイルが無かったオーダーの完納処理: {count} 件");
+        Log($"分割ファイルが無かったオーダーの完納処理: {count} 件" + (failed > 0 ? $"（失敗 {failed} 件）" : ""));
+        return failed;
+    }
+
+    /// <summary>フォルダ名の形式（例: "[{order}]{name}"）から、フォルダ名に一致する正規表現を作る</summary>
+    private static Regex FolderNamePattern(string format)
+    {
+        string p = Regex.Escape(format)
+            .Replace(@"\{order}", "(.+)")
+            .Replace(@"\{name}", "(.*)");
+        return new Regex("^" + p + "$", RegexOptions.IgnoreCase);
     }
 
     // ---------------------------------------------------------------
     // マージ: 同じキーの行は上書き、無ければ末尾に追加
     // ---------------------------------------------------------------
-    private static (int added, int updated) MergeIntoPlan(string planPath, Table incoming, Settings s, Encoding enc)
+    private static (int added, int updated) MergeIntoPlan(string planPath, Table incoming, Settings s, Encoding enc,
+                                                          PlanRunState run)
     {
         Table plan;
         string csvPath = Path.ChangeExtension(planPath, ".csv");
         if (File.Exists(planPath))
         {
             plan = ReadPlanXlsx(planPath);
-            if (s.BackupPlanFile)
-                File.Copy(planPath, planPath + ".bak", overwrite: true);
+            BackupPlan(planPath, s);
         }
         else if (File.Exists(csvPath))
         {
@@ -429,9 +478,12 @@ internal static class Program
         if (missing.Count > 0)
             Log($"[警告] 入荷予定ファイルに無い列は取り込みません: {string.Join(", ", missing)}");
 
+        // キー列。KeyColumns が空なら、入荷予定ファイルと新しいファイルの両方にある列すべて
         var keyCols = s.KeyColumns.Count > 0
             ? s.KeyColumns
-            : plan.Header.Where(h => h != lastUpdatedCol && h != statusCol).ToList();
+            : plan.Header.Where((h, i) => map[i] >= 0).ToList();
+        if (keyCols.Count == 0)
+            throw new InvalidOperationException($"入荷予定ファイルと新しいファイルに共通の列がありません: {planPath}");
         var keyIdx = keyCols.Select(k =>
         {
             int i = plan.IndexOf(k);
@@ -442,41 +494,60 @@ internal static class Program
         string KeyOf(List<string> row) =>
             string.Join("\u001F", keyIdx.Select(i => i < row.Count ? row[i].Trim() : ""));
 
-        // 既存行のキー → 行番号（大文字・小文字は区別しない）
-        var index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        // 既存行のキー → 行番号（同じキーの行が複数あれば全部。大文字・小文字は区別しない）
+        var index = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < plan.Rows.Count; i++)
-            index[KeyOf(plan.Rows[i])] = i;
+        {
+            string k = KeyOf(plan.Rows[i]);
+            if (!index.TryGetValue(k, out var list)) index[k] = list = new List<int>();
+            list.Add(i);
+        }
+        int dupKeys = index.Values.Count(v => v.Count > 1);
+        if (dupKeys > 0)
+            Log($"[警告] 入荷予定ファイルに同じキーの行があります（{dupKeys} 件）。同じキーの行はすべて上書きします: {planPath}");
 
         string now = DateTime.Now.ToString(s.LastUpdatedFormat);
-        var addedRows = new HashSet<int>();     // 今回追加した行
-        var updatedRows = new HashSet<int>();   // 今回上書きした行
         int added = 0, updated = 0;
         foreach (var inRow in incoming.Rows)
         {
             var row = map.Select(m => m >= 0 ? inRow[m] : "").ToList();
             string key = KeyOf(row);
 
-            if (index.TryGetValue(key, out int existing))
+            if (index.TryGetValue(key, out var targets))
             {
-                // 新しいファイルに無い列（最終更新日を含む）は元の値を残す
-                var old = plan.Rows[existing];
-                for (int c = 0; c < row.Count; c++)
-                    if (map[c] < 0) row[c] = old[c];
-
                 // 内容が同じでも上書きし、最終更新日を更新する
-                row[lastUpdatedIdx] = now;
-                plan.Rows[existing] = row;
-                updatedRows.Add(existing);
+                // 新しいファイルに無い列（状態・最終更新日・手で追加した列）は元の値を残す
+                foreach (int t in targets)
+                {
+                    var old = plan.Rows[t];
+                    var newRow = new List<string>(row);
+                    for (int c = 0; c < newRow.Count; c++)
+                        if (map[c] < 0) newRow[c] = old[c];
+                    newRow[lastUpdatedIdx] = now;
+                    plan.Rows[t] = newRow;
+                }
+                // 同じ実行の中で先に追加した行は「追加」のまま（黄色を消さない）
+                if (!run.Added.Contains(key)) run.Updated.Add(key);
                 updated++;
             }
             else
             {
                 row[lastUpdatedIdx] = now;
                 plan.Rows.Add(row);
-                index[key] = plan.Rows.Count - 1;
-                addedRows.Add(plan.Rows.Count - 1);
+                index[key] = new List<int> { plan.Rows.Count - 1 };
+                run.Added.Add(key);
                 added++;
             }
+        }
+
+        // この実行の中で追加・上書きした行（先に取り込んだ別のExcelの分も含む）
+        var addedRows = new HashSet<int>();
+        var updatedRows = new HashSet<int>();
+        for (int i = 0; i < plan.Rows.Count; i++)
+        {
+            string k = KeyOf(plan.Rows[i]);
+            if (run.Added.Contains(k)) addedRows.Add(i);
+            else if (run.Updated.Contains(k)) updatedRows.Add(i);
         }
 
         // 今回更新しなかった行は「完納」、更新した行は空にする
@@ -485,6 +556,40 @@ internal static class Program
 
         WritePlanXlsx(planPath, plan, s, addedRows, updatedRows);
         return (added, updated);
+    }
+
+    /// <summary>入荷予定ファイルを日時付きでバックアップし、古いものは世代数を超えた分を削除する</summary>
+    private static void BackupPlan(string planPath, Settings s)
+    {
+        if (s.BackupGenerations <= 0) return;
+
+        string dir = Path.Combine(Path.GetDirectoryName(planPath)!, s.BackupFolder);
+        Directory.CreateDirectory(dir);
+        string baseName = Path.GetFileNameWithoutExtension(planPath);
+        string ext = Path.GetExtension(planPath);
+        File.Copy(planPath, UniquePath(Path.Combine(dir, $"{baseName}_{DateTime.Now:yyyyMMdd_HHmmss}{ext}")));
+
+        // ファイル名の日時順で新しいものから世代数だけ残す
+        foreach (var old in Directory.GetFiles(dir, $"{baseName}_*{ext}")
+                     .OrderByDescending(f => Path.GetFileName(f), StringComparer.Ordinal)
+                     .Skip(s.BackupGenerations))
+        {
+            try { File.Delete(old); } catch { /* 消せないものは次回に回す */ }
+        }
+    }
+
+    /// <summary>同じ名前のファイルがあれば _2, _3 … を付けた名前を返す</summary>
+    private static string UniquePath(string path)
+    {
+        if (!File.Exists(path)) return path;
+        string dir = Path.GetDirectoryName(path)!;
+        string name = Path.GetFileNameWithoutExtension(path);
+        string ext = Path.GetExtension(path);
+        for (int n = 2; ; n++)
+        {
+            string p = Path.Combine(dir, $"{name}_{n}{ext}");
+            if (!File.Exists(p)) return p;
+        }
     }
 
     // ---------------------------------------------------------------
@@ -528,6 +633,9 @@ internal static class Program
         int cols = table.Header.Count;
         int rows = table.Rows.Count + 1;
 
+        // 書き込む前の最終行（空行を詰めて書くので、元の最終行より下に古い行が残らないよう後で消す）
+        int oldLastRow = isNew ? 0 : (ws.LastRowUsed()?.RowNumber() ?? 0);
+
         // 先頭の 0 が消えたり日付に化けたりしないよう、すべて文字列で書く
         ws.Range(1, 1, rows, cols).Style.NumberFormat.Format = "@";
 
@@ -539,6 +647,10 @@ internal static class Program
             for (int c = 0; c < cols; c++)
                 ws.Cell(r + 2, c + 1).Value = c < row.Count ? row[c] : "";
         }
+
+        // 書き込んだ範囲より下に残っている古い行を削除する
+        if (oldLastRow > rows)
+            ws.Rows(rows + 1, oldLastRow).Delete();
 
         // 行の背景色: 追加した行 = 黄色 / 上書きした行 = 色なし / 更新しなかった行 = グレー
         XLColor ToColor(string html) =>
@@ -681,6 +793,10 @@ internal static class Program
     {
         var s = LoadSettingsRaw(path);
         if (s.OutputColumns.Count == 0) throw new InvalidOperationException("OutputColumns が空です。");
+        // キー列が新しいファイルに無いと、全行が同じキーになって1行にまとまってしまうので止める
+        var notInOutput = s.KeyColumns.Where(k => !s.OutputColumns.Contains(k)).ToList();
+        if (notInOutput.Count > 0)
+            throw new InvalidOperationException($"KeyColumns の列が OutputColumns にありません: {string.Join(", ", notInOutput)}");
 
         // 相対パスは exe を実行したときのカレントフォルダを基準に絶対パスへ変換する
         string baseDir = Environment.CurrentDirectory;

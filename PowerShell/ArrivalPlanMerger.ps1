@@ -31,6 +31,8 @@ $Config = @{
     OutputColumns    = @('オーダー番号', '品番', '品名', '数量', '入荷予定日')
     # ファイル分割に使う列
     OrderNoColumn    = 'オーダー番号'
+    # オーダー名の列（フォルダ名に使う。OutputColumns に無くてもよい。'' ならオーダー番号だけ）
+    OrderNameColumn  = 'オーダー名'
 
     # 残す行の条件（すべて満たす行だけ残す。@() なら全行）
     # Operator: Equals / NotEquals / Contains / NotContains / In / NotIn / Empty / NotEmpty / Regex
@@ -44,6 +46,11 @@ $Config = @{
     OrderRootFolder  = 'C:\Work\入荷\オーダー'
     # オーダー別フォルダが無いとき作るか（$false ならスキップして警告）
     CreateOrderFolderIfMissing = $true
+    # オーダー別フォルダ名。{order} = オーダー番号, {name} = オーダー名
+    # オーダー番号だけのフォルダなど、同じ番号の既存フォルダは自動でこの名前に付け直す
+    OrderFolderNameFormat = '{order}_{name}'
+    # 今回分割ファイルが作られなかったオーダーは、入荷予定ファイルの全行を完納にする
+    CompleteMissingOrders = $true
     # マージに使った分割CSVの移動先（相対パスなら各オーダーフォルダの中）
     OldFolder        = 'old'
 
@@ -60,6 +67,8 @@ $Config = @{
     CompletedText    = '完納'
     # 今回のマージで更新しなかった行の背景色（'#RRGGBB'。'' なら色を付けない）
     UntouchedRowColor = '#D9D9D9'
+    # 今回のマージで新しく追加した行の背景色（'#RRGGBB'。'' なら色を付けない）
+    AddedRowColor     = '#FFFF00'
     # 同じ行とみなす列（@() なら全列一致で判定）
     KeyColumns       = @('オーダー番号', '品番')
 
@@ -217,9 +226,19 @@ function Read-PlanXlsx([string]$Path) {
     }
 }
 
-function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [hashtable]$Touched) {
+# '#RRGGBB' → Excel の色（BGR の整数）。空なら $null
+function ConvertTo-ExcelColor([string]$Html) {
+    if ([string]::IsNullOrWhiteSpace($Html)) { return $null }
+    $hex = $Html.Trim().TrimStart('#')
+    return [Convert]::ToInt32($hex.Substring(0, 2), 16) +
+           [Convert]::ToInt32($hex.Substring(2, 2), 16) * 256 +
+           [Convert]::ToInt32($hex.Substring(4, 2), 16) * 65536
+}
+
+# $RowState: 行番号 → 'added'（追加）/ 'updated'（上書き）。無い行は「今回更新しなかった行」
+function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [hashtable]$RowState) {
     $wb = $null; $ws = $null; $range = $null
-    $isNew = -not (Test-Path $Path)
+    $isNew = -not (Test-Path -LiteralPath $Path)
     try {
         if ($isNew) {
             $wb = $script:Excel.Workbooks.Add()
@@ -244,23 +263,24 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [hashtable]$Touche
         $range.NumberFormat = '@'
         $range.Value2 = $arr
 
-        # 今回更新しなかった行に色を付ける（更新した行は色を消す）
+        # 行の背景色: 追加した行 = 黄色 / 上書きした行 = 色なし / 更新しなかった行 = グレー
         # COM の呼び出し回数を減らすため、同じ状態が続く行はまとめて塗る
-        if ($Config.UntouchedRowColor) {
-            $hex = $Config.UntouchedRowColor.TrimStart('#')
-            $bgr = [Convert]::ToInt32($hex.Substring(0, 2), 16) +
-                   [Convert]::ToInt32($hex.Substring(2, 2), 16) * 256 +
-                   [Convert]::ToInt32($hex.Substring(4, 2), 16) * 65536
-            $start = 0
-            for ($r = 1; $r -le $rowList.Count; $r++) {
-                if ($r -lt $rowList.Count -and $Touched.ContainsKey($r) -eq $Touched.ContainsKey($start)) { continue }
-                # $start ～ $r-1 行目（データ行。シート上は +2 行目）が同じ状態
-                $band = $ws.Range($ws.Cells.Item($start + 2, 1), $ws.Cells.Item($r + 1, $Cols.Count))
-                if ($Touched.ContainsKey($start)) { $band.Interior.ColorIndex = -4142 }   # xlNone
-                else                              { $band.Interior.Color = $bgr }
-                Release-Com $band
-                $start = $r
-            }
+        $colors = @{
+            added     = ConvertTo-ExcelColor $Config.AddedRowColor
+            updated   = $null
+            untouched = ConvertTo-ExcelColor $Config.UntouchedRowColor
+        }
+        $stateOf = { param($i) if ($RowState.ContainsKey($i)) { $RowState[$i] } else { 'untouched' } }
+        $start = 0
+        for ($r = 1; $r -le $rowList.Count; $r++) {
+            if ($r -lt $rowList.Count -and (& $stateOf $r) -eq (& $stateOf $start)) { continue }
+            # $start ～ $r-1 行目（データ行。シート上は +2 行目）が同じ状態
+            $band = $ws.Range($ws.Cells.Item($start + 2, 1), $ws.Cells.Item($r + 1, $Cols.Count))
+            $color = $colors[(& $stateOf $start)]
+            if ($null -eq $color) { $band.Interior.ColorIndex = -4142 }   # xlNone（色なし）
+            else                  { $band.Interior.Color = $color }
+            Release-Com $band
+            $start = $r
         }
 
         if ($isNew) {
@@ -270,10 +290,10 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [hashtable]$Touche
 
         # 一時ファイルに保存してから置き換える（途中で落ちても元ファイルが壊れない）
         $tmp = "$Path.tmp.xlsx"
-        if (Test-Path $tmp) { Remove-Item $tmp -Force }
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
         $wb.SaveAs($tmp, 51)   # 51 = xlOpenXMLWorkbook (.xlsx)
         $wb.Close($false); $wb = $null
-        Move-Item -Path $tmp -Destination $Path -Force
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
     }
     finally {
         if ($wb) { $wb.Close($false) }
@@ -289,18 +309,18 @@ function Save-Csv($Rows, [string[]]$Columns, [string]$Path) {
     if (@($Rows).Count -eq 0) {
         # 行が無いときも見出しだけは書く
         ($Columns | ForEach-Object { '"' + $_.Replace('"', '""') + '"' }) -join ',' |
-            Set-Content -Path $tmp -Encoding $CsvEncoding
+            Set-Content -LiteralPath $tmp -Encoding $CsvEncoding
     }
     else {
         $Rows | Select-Object -Property $Columns |
-            Export-Csv -Path $tmp -NoTypeInformation -Encoding $CsvEncoding
+            Export-Csv -LiteralPath $tmp -NoTypeInformation -Encoding $CsvEncoding
     }
-    Move-Item -Path $tmp -Destination $Path -Force
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 
 # 入荷予定ファイルの見出し（行が0件でも取れるように1行目から読む）
 function Get-CsvHeader([string]$Path) {
-    $first = Get-Content -Path $Path -Encoding $CsvEncoding -TotalCount 1
+    $first = Get-Content -LiteralPath $Path -Encoding $CsvEncoding -TotalCount 1
     if (-not $first) { return @() }
     return @($first -split ',' | ForEach-Object { $_.Trim().Trim('"') })
 }
@@ -335,16 +355,16 @@ function Merge-Plan([string]$PlanPath, $NewRows) {
     $csvPath = [IO.Path]::ChangeExtension($PlanPath, '.csv')
     $planRows = New-Object System.Collections.ArrayList
 
-    if (Test-Path $PlanPath) {
+    if (Test-Path -LiteralPath $PlanPath) {
         $plan = Read-PlanXlsx $PlanPath
         $planCols = @($plan.Cols)
         foreach ($r in $plan.Rows) { [void]$planRows.Add($r) }
-        if ($Config.BackupPlanFile) { Copy-Item $PlanPath "$PlanPath.bak" -Force }
+        if ($Config.BackupPlanFile) { Copy-Item -LiteralPath $PlanPath -Destination "$PlanPath.bak" -Force }
     }
-    elseif (Test-Path $csvPath) {
+    elseif (Test-Path -LiteralPath $csvPath) {
         # 以前の CSV 版の入荷予定ファイルがあれば、その内容を引き継いで Excel にする
         $planCols = @(Get-CsvHeader $csvPath)
-        foreach ($r in @(Import-Csv -Path $csvPath -Encoding $CsvEncoding)) { [void]$planRows.Add($r) }
+        foreach ($r in @(Import-Csv -LiteralPath $csvPath -Encoding $CsvEncoding)) { [void]$planRows.Add($r) }
         Write-Log "  CSV の入荷予定ファイルを Excel に移行: $csvPath → $PlanPath"
     }
     else {
@@ -388,7 +408,7 @@ function Merge-Plan([string]$PlanPath, $NewRows) {
     for ($i = 0; $i -lt $planRows.Count; $i++) { $index[(Get-RowKey $planRows[$i] $keyCols)] = $i }
 
     $now = Get-Date -Format $Config.LastUpdatedFormat
-    $touched = @{}   # 今回追加・上書きした行番号
+    $rowState = @{}   # 行番号 → 'added' / 'updated'
     $added = 0; $updated = 0
     foreach ($n in $NewRows) {
         $key = Get-RowKey $n $keyCols
@@ -398,7 +418,7 @@ function Merge-Plan([string]$PlanPath, $NewRows) {
             $old = $planRows[$index[$key]]
             foreach ($c in $copyCols) { $old.$c = $n.$c }
             $old.$lastCol = $now
-            $touched[$index[$key]] = $true
+            $rowState[$index[$key]] = 'updated'
             $updated++
         }
         else {
@@ -409,17 +429,17 @@ function Merge-Plan([string]$PlanPath, $NewRows) {
             }
             $obj[$lastCol] = $now
             $index[$key] = $planRows.Add([pscustomobject]$obj)
-            $touched[$index[$key]] = $true
+            $rowState[$index[$key]] = 'added'
             $added++
         }
     }
 
     # 今回更新しなかった行は「完納」、更新した行は空にする
     for ($i = 0; $i -lt $planRows.Count; $i++) {
-        $planRows[$i].$statusCol = if ($touched.ContainsKey($i)) { '' } else { $Config.CompletedText }
+        $planRows[$i].$statusCol = if ($rowState.ContainsKey($i)) { '' } else { $Config.CompletedText }
     }
 
-    Save-PlanXlsx $PlanPath $planCols $planRows $touched
+    Save-PlanXlsx $PlanPath $planCols $planRows $rowState
     return @($added, $updated)
 }
 
@@ -433,10 +453,10 @@ function Invoke-OneExcel([string]$ExcelPath) {
     $tmpCsv = Join-Path $env:TEMP ('arrival_' + [guid]::NewGuid().ToString('N') + '.csv')
     try {
         Convert-ExcelToCsv $ExcelPath $tmpCsv
-        $rows = @(Import-Csv -Path $tmpCsv -Encoding $CsvEncoding)
+        $rows = @(Import-Csv -LiteralPath $tmpCsv -Encoding $CsvEncoding)
     }
     finally {
-        if (Test-Path $tmpCsv) { Remove-Item $tmpCsv -Force }
+        if (Test-Path -LiteralPath $tmpCsv) { Remove-Item -LiteralPath $tmpCsv -Force }
     }
 
     if ($rows.Count -eq 0) { Write-Log '  データ行がありません。'; return }
@@ -444,6 +464,13 @@ function Invoke-OneExcel([string]$ExcelPath) {
     $srcCols = @($rows[0].PSObject.Properties.Name)
     foreach ($c in $Config.OutputColumns) {
         if ($srcCols -notcontains $c) { throw "Excel に列「$c」が見つかりません。" }
+    }
+    if ($srcCols -notcontains $Config.OrderNoColumn) {
+        throw "オーダー番号列「$($Config.OrderNoColumn)」が Excel に見つかりません。"
+    }
+    $nameCol = $Config.OrderNameColumn
+    if ($nameCol -and $srcCols -notcontains $nameCol) {
+        throw "オーダー名列「$nameCol」が Excel に見つかりません。"
     }
 
     # ③ 必要な行だけ抜き出す（元の全列で判定）
@@ -455,51 +482,150 @@ function Invoke-OneExcel([string]$ExcelPath) {
         $rows = @($rows | Where-Object { Test-RowFilter $_ $f })
     }
     Write-Log "  行の抽出: $before 行 → $($rows.Count) 行"
+    $rows = @($rows | Where-Object { -not [string]::IsNullOrWhiteSpace($_.($Config.OrderNoColumn)) })
     if ($rows.Count -eq 0) { return }
 
-    # ② 必要な列だけに加工する
-    if ($Config.OutputColumns -notcontains $Config.OrderNoColumn) {
-        throw "オーダー番号列「$($Config.OrderNoColumn)」が OutputColumns に含まれていません。"
-    }
-    $rows = @($rows | Select-Object -Property $Config.OutputColumns |
-              Where-Object { -not [string]::IsNullOrWhiteSpace($_.($Config.OrderNoColumn)) })
-
-    # ④ オーダー番号でファイルを分ける
+    # ④ オーダー番号でファイルを分ける（オーダー名は残さない列でも使えるよう、元の全列で分ける）
     $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $groups = $rows | Group-Object -Property { ([string]$_.($Config.OrderNoColumn)).Trim() }
 
     foreach ($g in $groups) {
-        $order  = $g.Name
-        $folder = Join-Path $Config.OrderRootFolder (Get-SafeName $order)
-
-        # ⑤ オーダー別フォルダに移動する
-        if (-not (Test-Path $folder)) {
-            if (-not $Config.CreateOrderFolderIfMissing) {
-                Write-Log "  [警告] フォルダが無いためスキップ: $folder"
-                continue
-            }
-            New-Item -ItemType Directory -Path $folder -Force | Out-Null
-            Write-Log "  フォルダ作成: $folder"
+        $order = $g.Name
+        $name  = ''
+        if ($nameCol) {
+            $name = @($g.Group | ForEach-Object { ([string]$_.$nameCol).Trim() } | Where-Object { $_ -ne '' }) |
+                    Select-Object -First 1
+            if ($null -eq $name) { $name = '' }
         }
+
+        # ⑤ オーダー別フォルダ（オーダー番号_オーダー名）に移動する
+        $folder = Get-OrderFolder $order $name
+        if (-not $folder) { continue }
+        [void]$script:ProcessedFolders.Add([IO.Path]::GetFullPath($folder).TrimEnd('\', '/'))
+
+        # ② 必要な列だけに加工する
+        $part = @($g.Group | Select-Object -Property $Config.OutputColumns)
 
         $splitName = "{0}_{1}.csv" -f (Get-SafeName $order), $timestamp
         $splitPath = Join-Path $folder $splitName
-        Save-Csv $g.Group $Config.OutputColumns $splitPath
+        Save-Csv $part $Config.OutputColumns $splitPath
 
         # ⑥ マージ
         $planPath = Join-Path $folder $Config.PlanFileName
-        $result = Merge-Plan $planPath $g.Group
+        $result = Merge-Plan $planPath $part
         Write-Log ("  オーダー {0}: 追加 {1} 行 / 上書き {2} 行" -f $order, $result[0], $result[1])
 
         # ⑦ マージに使った新しいファイルをオールドフォルダに移動する
         if ([IO.Path]::IsPathRooted($Config.OldFolder)) {
-            $oldFolder = Join-Path $Config.OldFolder (Get-SafeName $order)
+            $oldFolder = Join-Path $Config.OldFolder (Split-Path $folder -Leaf)
         } else {
             $oldFolder = Join-Path $folder $Config.OldFolder
         }
-        New-Item -ItemType Directory -Path $oldFolder -Force | Out-Null
-        Move-Item -Path $splitPath -Destination (Join-Path $oldFolder $splitName) -Force
+        [void][IO.Directory]::CreateDirectory($oldFolder)
+        Move-Item -LiteralPath $splitPath -Destination (Join-Path $oldFolder $splitName) -Force
     }
+}
+
+# ---------------------------------------------------------------------
+# オーダー別フォルダを探す。無ければ作る。
+#  ・「オーダー番号_オーダー名」のフォルダがあればそれを使う
+#  ・オーダー番号だけのフォルダ（以前の形式）や、オーダー名が違うフォルダがあれば、名前を付け直して使う
+# ---------------------------------------------------------------------
+function Get-OrderFolder([string]$Order, [string]$Name) {
+    $orderPart = Get-SafeName $Order
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        $desiredName = $orderPart
+    } else {
+        $desiredName = Get-SafeName ($Config.OrderFolderNameFormat.Replace('{order}', $Order).Replace('{name}', $Name))
+    }
+    $desired = Join-Path $Config.OrderRootFolder $desiredName
+    if ([IO.Directory]::Exists($desired)) { return $desired }
+
+    # 同じオーダー番号の既存フォルダ（「番号」または「番号_…」。番号だけのフォルダを優先）
+    $existing = @()
+    if ([IO.Directory]::Exists($Config.OrderRootFolder)) {
+        $existing = @([IO.Directory]::GetDirectories($Config.OrderRootFolder) | Where-Object {
+                $n = [IO.Path]::GetFileName($_)
+                $n.Equals($orderPart, [StringComparison]::OrdinalIgnoreCase) -or
+                $n.StartsWith($orderPart + '_', [StringComparison]::OrdinalIgnoreCase)
+            } | Sort-Object { if ([IO.Path]::GetFileName($_) -eq $orderPart) { 0 } else { 1 } })
+    }
+
+    if ($existing.Count -gt 1) {
+        Write-Log ("  [警告] オーダー {0} のフォルダが複数あります。{1} を使います: {2}" -f $Order,
+            [IO.Path]::GetFileName($existing[0]), (($existing | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ', '))
+    }
+
+    if ($existing.Count -gt 0) {
+        $found = $existing[0]
+        try {
+            [IO.Directory]::Move($found, $desired)
+            Write-Log "  フォルダ名を変更: $([IO.Path]::GetFileName($found)) → $desiredName"
+            return $desired
+        }
+        catch {
+            # 中のファイルを開いているなどで変更できないときは、元のフォルダをそのまま使う
+            Write-Log "  [警告] フォルダ名を変更できないため元の名前のまま使います: $([IO.Path]::GetFileName($found)) ($($_.Exception.Message))"
+            return $found
+        }
+    }
+
+    if (-not $Config.CreateOrderFolderIfMissing) {
+        Write-Log "  [警告] フォルダが無いためスキップ: $desired"
+        return $null
+    }
+    [void][IO.Directory]::CreateDirectory($desired)
+    Write-Log "  フォルダ作成: $desired"
+    return $desired
+}
+
+# ---------------------------------------------------------------------
+# ⑧ 分割ファイルが作られなかったオーダーを完納にする
+# ---------------------------------------------------------------------
+function Complete-MissingOrders {
+    if (-not [IO.Directory]::Exists($Config.OrderRootFolder)) { return }
+
+    $count = 0
+    foreach ($folder in @([IO.Directory]::GetDirectories($Config.OrderRootFolder) | Sort-Object)) {
+        if ($script:ProcessedFolders.Contains([IO.Path]::GetFullPath($folder).TrimEnd('\', '/'))) { continue }
+        $planPath = Join-Path $folder $Config.PlanFileName
+        if (-not [IO.File]::Exists($planPath)) { continue }
+
+        try {
+            if (Complete-Plan $planPath) {
+                $count++
+                Write-Log "完納にしました: $([IO.Path]::GetFileName($folder))"
+            }
+        }
+        catch {
+            Write-Log "[エラー] 完納処理に失敗: $([IO.Path]::GetFileName($folder)): $($_.Exception.Message)"
+        }
+    }
+    Write-Log "分割ファイルが無かったオーダーの完納処理: $count 件"
+}
+
+# 入荷予定ファイルの全行を完納にする。変更が無ければ保存せず $false を返す
+function Complete-Plan([string]$PlanPath) {
+    $plan = Read-PlanXlsx $PlanPath
+    $planRows = $plan.Rows
+    if ($planRows.Count -eq 0) { return $false }
+    $planCols = @($plan.Cols)
+
+    $statusCol = $Config.StatusColumn
+    if ($planCols -notcontains $statusCol) {
+        $planCols = @($statusCol) + $planCols
+        foreach ($r in $planRows) { $r | Add-Member -NotePropertyName $statusCol -NotePropertyValue '' -Force }
+    }
+
+    $notDone = @($planRows | Where-Object { [string]$_.$statusCol -ne $Config.CompletedText })
+    if ($notDone.Count -eq 0) { return $false }
+
+    if ($Config.BackupPlanFile) { Copy-Item -LiteralPath $PlanPath -Destination "$PlanPath.bak" -Force }
+    foreach ($r in $planRows) { $r.$statusCol = $Config.CompletedText }
+
+    # 最終更新日は変えない。全行「今回更新しなかった行」の色にする
+    Save-PlanXlsx $PlanPath $planCols $planRows @{}
+    return $true
 }
 
 # =====================================================================
@@ -515,6 +641,8 @@ if ($files.Count -eq 0) {
 }
 
 $errors = 0
+# 今回分割ファイルを作ったオーダー別フォルダ
+$script:ProcessedFolders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 Start-Excel
 try {
 foreach ($f in $files) {
@@ -531,6 +659,13 @@ foreach ($f in $files) {
         $errors++
         Write-Log "[エラー] $($f.Name): $($_.Exception.Message)"
     }
+}
+
+# ⑧ 分割ファイルが作られなかったオーダーは、入荷予定ファイルをすべて完納にする
+#    （エラーがあったときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない）
+if ($Config.CompleteMissingOrders) {
+    if ($errors -gt 0) { Write-Log '[警告] エラーがあったため、分割ファイルが無かったオーダーの完納処理は行いません。' }
+    else               { Complete-MissingOrders }
 }
 }
 finally {

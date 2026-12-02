@@ -20,6 +20,8 @@ public sealed class Settings
     public List<string> OutputColumns { get; set; } = new();
     /// <summary>ファイル分割に使うオーダー番号の列名</summary>
     public string OrderNoColumn { get; set; } = "";
+    /// <summary>オーダー名の列名（フォルダ名に使う。OutputColumns に無くてもよい。空ならオーダー番号だけ）</summary>
+    public string OrderNameColumn { get; set; } = "";
 
     /// <summary>残す行の条件（すべて満たす行だけ残す。空なら全行）</summary>
     public List<RowFilter> RowFilters { get; set; } = new();
@@ -28,6 +30,10 @@ public sealed class Settings
     public string OrderRootFolder { get; set; } = "";
     /// <summary>オーダー別フォルダが無いとき作るか（falseならスキップして警告）</summary>
     public bool CreateOrderFolderIfMissing { get; set; } = true;
+    /// <summary>オーダー別フォルダ名の形式。{order} と {name} が使える</summary>
+    public string OrderFolderNameFormat { get; set; } = "{order}_{name}";
+    /// <summary>今回の実行で分割ファイルが作られなかったオーダーの入荷予定ファイルを、すべて完納にするか</summary>
+    public bool CompleteMissingOrders { get; set; } = true;
     /// <summary>分割CSVのファイル名。{order} と {timestamp} が使える</summary>
     public string SplitFileNameFormat { get; set; } = "{order}_{timestamp}.csv";
     /// <summary>マージに使った分割CSVの移動先。フォルダ名だけなら各オーダーフォルダの中、パス指定ならカレントフォルダ基準</summary>
@@ -47,6 +53,8 @@ public sealed class Settings
     public string CompletedText { get; set; } = "完納";
     /// <summary>今回のマージで更新しなかった行の背景色（"#RRGGBB"。空なら色を付けない）</summary>
     public string UntouchedRowColor { get; set; } = "#D9D9D9";
+    /// <summary>今回のマージで新しく追加した行の背景色（"#RRGGBB"。空なら色を付けない）</summary>
+    public string AddedRowColor { get; set; } = "#FFFF00";
     /// <summary>同じ行とみなす列。空なら全列一致で判定</summary>
     public List<string> KeyColumns { get; set; } = new();
 
@@ -142,11 +150,13 @@ internal static class Program
             }
 
             int errorCount = 0;
+            // 今回分割ファイルを作ったオーダー別フォルダ
+            var processedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var file in excelFiles)
             {
                 try
                 {
-                    ProcessExcel(file, settings, encoding);
+                    ProcessExcel(file, settings, encoding, processedFolders);
                     MoveToProcessed(file, settings);
                 }
                 catch (Exception ex)
@@ -154,6 +164,16 @@ internal static class Program
                     errorCount++;
                     Log($"[エラー] {Path.GetFileName(file)}: {ex.Message}");
                 }
+            }
+
+            // ⑧ 分割ファイルが作られなかったオーダーは、入荷予定ファイルをすべて完納にする
+            //    （エラーがあったときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない）
+            if (settings.CompleteMissingOrders)
+            {
+                if (errorCount > 0)
+                    Log("[警告] エラーがあったため、分割ファイルが無かったオーダーの完納処理は行いません。");
+                else
+                    CompleteMissingOrders(settings, processedFolders);
             }
 
             Log($"完了: {excelFiles.Count - errorCount} 件成功 / {errorCount} 件失敗");
@@ -173,7 +193,7 @@ internal static class Program
     // ---------------------------------------------------------------
     // 1ファイル分の処理
     // ---------------------------------------------------------------
-    private static void ProcessExcel(string excelPath, Settings s, Encoding enc)
+    private static void ProcessExcel(string excelPath, Settings s, Encoding enc, HashSet<string> processedFolders)
     {
         Log($"--- {Path.GetFileName(excelPath)} ---");
 
@@ -184,14 +204,20 @@ internal static class Program
         // ③ 必要な行だけ抜き出す（条件は元の全列で判定するので、残さない列でも絞り込める）
         var filtered = FilterRows(source, s.RowFilters);
         Log($"行の抽出: {source.Rows.Count} 行 → {filtered.Rows.Count} 行");
-        var trimmed = SelectColumns(filtered, s.OutputColumns);
 
-        // ④ オーダー番号でファイルを分ける
-        int orderIdx = trimmed.IndexOf(s.OrderNoColumn);
+        // ④ オーダー番号でファイルを分ける（オーダー名は残さない列でも使えるよう、元の全列で分ける）
+        int orderIdx = filtered.IndexOf(s.OrderNoColumn);
         if (orderIdx < 0)
-            throw new InvalidOperationException($"オーダー番号列「{s.OrderNoColumn}」が OutputColumns に含まれていません。");
+            throw new InvalidOperationException($"オーダー番号列「{s.OrderNoColumn}」がExcelに見つかりません。");
+        int nameIdx = -1;
+        if (!string.IsNullOrWhiteSpace(s.OrderNameColumn))
+        {
+            nameIdx = filtered.IndexOf(s.OrderNameColumn);
+            if (nameIdx < 0)
+                throw new InvalidOperationException($"オーダー名列「{s.OrderNameColumn}」がExcelに見つかりません。");
+        }
 
-        var groups = trimmed.Rows
+        var groups = filtered.Rows
             .Where(r => !string.IsNullOrWhiteSpace(r[orderIdx]))
             .GroupBy(r => r[orderIdx].Trim(), StringComparer.OrdinalIgnoreCase); // Windowsのフォルダ名と同じく大文字・小文字を区別しない
 
@@ -200,23 +226,18 @@ internal static class Program
         foreach (var g in groups)
         {
             string order = g.Key;
-            string folder = Path.Combine(s.OrderRootFolder, SanitizeFileName(order));
+            string name = nameIdx < 0 ? ""
+                : g.Select(r => r[nameIdx].Trim()).FirstOrDefault(v => v.Length > 0) ?? "";
 
-            // ⑤ オーダー別フォルダに移動する
-            if (!Directory.Exists(folder))
-            {
-                if (!s.CreateOrderFolderIfMissing)
-                {
-                    Log($"[警告] フォルダがないためスキップ: {folder}");
-                    continue;
-                }
-                Directory.CreateDirectory(folder);
-                Log($"フォルダ作成: {folder}");
-            }
+            // ⑤ オーダー別フォルダ（オーダー番号_オーダー名）に移動する
+            string? folder = GetOrderFolder(s, order, name);
+            if (folder == null) continue;
+            processedFolders.Add(Path.GetFullPath(folder).TrimEnd('\\', '/'));
 
-            var part = new Table();
-            part.Header.AddRange(trimmed.Header);
-            part.Rows.AddRange(g);
+            var groupTable = new Table();
+            groupTable.Header.AddRange(filtered.Header);
+            groupTable.Rows.AddRange(g);
+            var part = SelectColumns(groupTable, s.OutputColumns);
 
             string splitName = s.SplitFileNameFormat
                 .Replace("{order}", SanitizeFileName(order))
@@ -231,11 +252,127 @@ internal static class Program
 
             // ⑦ マージに使った新しいファイルをオールドフォルダに移動する
             string oldFolder = Path.IsPathRooted(s.OldFolder)
-                ? Path.Combine(s.OldFolder, SanitizeFileName(order))
+                ? Path.Combine(s.OldFolder, Path.GetFileName(folder))
                 : Path.Combine(folder, s.OldFolder);
             Directory.CreateDirectory(oldFolder);
             File.Move(splitPath, Path.Combine(oldFolder, splitName), overwrite: true);
         }
+    }
+
+    /// <summary>
+    /// オーダー別フォルダを探す。無ければ作る。
+    /// ・「オーダー番号_オーダー名」のフォルダがあればそれを使う
+    /// ・オーダー番号だけのフォルダ（以前の形式）や、オーダー名が違うフォルダがあれば、名前を付け直して使う
+    /// </summary>
+    private static string? GetOrderFolder(Settings s, string order, string name)
+    {
+        string orderPart = SanitizeFileName(order);
+        string desiredName = string.IsNullOrWhiteSpace(name)
+            ? orderPart
+            : SanitizeFileName(s.OrderFolderNameFormat.Replace("{order}", order).Replace("{name}", name));
+        string desired = Path.Combine(s.OrderRootFolder, desiredName);
+        if (Directory.Exists(desired)) return desired;
+
+        // 同じオーダー番号の既存フォルダ（「番号」または「番号_…」）
+        var existing = Directory.Exists(s.OrderRootFolder)
+            ? Directory.GetDirectories(s.OrderRootFolder)
+                .Where(d =>
+                {
+                    string n = Path.GetFileName(d);
+                    return n.Equals(orderPart, StringComparison.OrdinalIgnoreCase)
+                        || n.StartsWith(orderPart + "_", StringComparison.OrdinalIgnoreCase);
+                })
+                // オーダー番号だけのフォルダを優先する
+                .OrderBy(d => Path.GetFileName(d).Equals(orderPart, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .ToList()
+            : new List<string>();
+
+        if (existing.Count > 1)
+            Log($"[警告] オーダー {order} のフォルダが複数あります。{Path.GetFileName(existing[0])} を使います: "
+                + string.Join(", ", existing.Select(Path.GetFileName)));
+
+        if (existing.Count > 0)
+        {
+            string found = existing[0];
+            try
+            {
+                Directory.Move(found, desired);
+                Log($"フォルダ名を変更: {Path.GetFileName(found)} → {desiredName}");
+                return desired;
+            }
+            catch (Exception ex)
+            {
+                // 中のファイルを開いているなどで変更できないときは、元のフォルダをそのまま使う
+                Log($"[警告] フォルダ名を変更できないため元の名前のまま使います: {Path.GetFileName(found)} ({ex.Message})");
+                return found;
+            }
+        }
+
+        if (!s.CreateOrderFolderIfMissing)
+        {
+            Log($"[警告] フォルダが無いためスキップ: {desired}");
+            return null;
+        }
+        Directory.CreateDirectory(desired);
+        Log($"フォルダ作成: {desired}");
+        return desired;
+    }
+
+    // ---------------------------------------------------------------
+    // ⑧ 分割ファイルが作られなかったオーダーを完納にする
+    // ---------------------------------------------------------------
+    private static void CompleteMissingOrders(Settings s, HashSet<string> processedFolders)
+    {
+        if (!Directory.Exists(s.OrderRootFolder)) return;
+
+        int count = 0;
+        foreach (var folder in Directory.GetDirectories(s.OrderRootFolder).OrderBy(d => d))
+        {
+            if (processedFolders.Contains(Path.GetFullPath(folder).TrimEnd('\\', '/'))) continue;
+            string planPath = Path.Combine(folder, s.PlanFileName);
+            if (!File.Exists(planPath)) continue;
+
+            try
+            {
+                if (CompletePlan(planPath, s))
+                {
+                    count++;
+                    Log($"完納にしました: {Path.GetFileName(folder)}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"[エラー] 完納処理に失敗: {Path.GetFileName(folder)}: {ex.Message}");
+            }
+        }
+        Log($"分割ファイルが無かったオーダーの完納処理: {count} 件");
+    }
+
+    /// <summary>入荷予定ファイルの全行を完納にする。変更が無ければ保存せず false を返す</summary>
+    private static bool CompletePlan(string planPath, Settings s)
+    {
+        var plan = ReadPlanXlsx(planPath);
+        if (plan.Rows.Count == 0) return false;
+
+        int statusIdx = plan.IndexOf(s.StatusColumn);
+        if (statusIdx < 0)
+        {
+            plan.Header.Insert(0, s.StatusColumn);
+            foreach (var r in plan.Rows) r.Insert(0, "");
+            statusIdx = 0;
+        }
+        foreach (var r in plan.Rows)
+            while (r.Count < plan.Header.Count) r.Add("");
+
+        if (plan.Rows.All(r => r[statusIdx] == s.CompletedText)) return false;
+
+        if (s.BackupPlanFile)
+            File.Copy(planPath, planPath + ".bak", overwrite: true);
+        foreach (var r in plan.Rows) r[statusIdx] = s.CompletedText;
+
+        // 最終更新日は変えない。全行「今回更新しなかった行」の色にする
+        WritePlanXlsx(planPath, plan, s, new HashSet<int>(), new HashSet<int>());
+        return true;
     }
 
     // ---------------------------------------------------------------
@@ -383,7 +520,8 @@ internal static class Program
             index[KeyOf(plan.Rows[i])] = i;
 
         string now = DateTime.Now.ToString(s.LastUpdatedFormat);
-        var touched = new HashSet<int>();   // 今回追加・上書きした行
+        var addedRows = new HashSet<int>();     // 今回追加した行
+        var updatedRows = new HashSet<int>();   // 今回上書きした行
         int added = 0, updated = 0;
         foreach (var inRow in incoming.Rows)
         {
@@ -400,7 +538,7 @@ internal static class Program
                 // 内容が同じでも上書きし、最終更新日を更新する
                 row[lastUpdatedIdx] = now;
                 plan.Rows[existing] = row;
-                touched.Add(existing);
+                updatedRows.Add(existing);
                 updated++;
             }
             else
@@ -408,16 +546,16 @@ internal static class Program
                 row[lastUpdatedIdx] = now;
                 plan.Rows.Add(row);
                 index[key] = plan.Rows.Count - 1;
-                touched.Add(plan.Rows.Count - 1);
+                addedRows.Add(plan.Rows.Count - 1);
                 added++;
             }
         }
 
         // 今回更新しなかった行は「完納」、更新した行は空にする
         for (int i = 0; i < plan.Rows.Count; i++)
-            plan.Rows[i][statusIdx] = touched.Contains(i) ? "" : s.CompletedText;
+            plan.Rows[i][statusIdx] = addedRows.Contains(i) || updatedRows.Contains(i) ? "" : s.CompletedText;
 
-        WritePlanXlsx(planPath, plan, s.PlanSheetName, touched, s.UntouchedRowColor);
+        WritePlanXlsx(planPath, plan, s, addedRows, updatedRows);
         return (added, updated);
     }
 
@@ -450,9 +588,10 @@ internal static class Program
         return table;
     }
 
-    private static void WritePlanXlsx(string path, Table table, string sheetName,
-                                      HashSet<int> touched, string untouchedColor)
+    private static void WritePlanXlsx(string path, Table table, Settings s,
+                                      HashSet<int> addedRows, HashSet<int> updatedRows)
     {
+        string sheetName = s.PlanSheetName;
         // 既存ファイルがあれば開いて値だけ書き換える（列幅や色などの書式は残る）
         bool isNew = !File.Exists(path);
         using var wb = isNew ? new XLWorkbook() : OpenWorkbook(path);
@@ -473,13 +612,17 @@ internal static class Program
                 ws.Cell(r + 2, c + 1).Value = c < row.Count ? row[c] : "";
         }
 
-        // 今回更新しなかった行に色を付ける（更新した行は色を消す）
-        if (!string.IsNullOrWhiteSpace(untouchedColor))
+        // 行の背景色: 追加した行 = 黄色 / 上書きした行 = 色なし / 更新しなかった行 = グレー
+        XLColor ToColor(string html) =>
+            string.IsNullOrWhiteSpace(html) ? XLColor.NoColor : XLColor.FromHtml(html);
+        var addedColor = ToColor(s.AddedRowColor);
+        var untouchedColor = ToColor(s.UntouchedRowColor);
+        for (int r = 0; r < table.Rows.Count; r++)
         {
-            var color = XLColor.FromHtml(untouchedColor);
-            for (int r = 0; r < table.Rows.Count; r++)
-                ws.Range(r + 2, 1, r + 2, cols).Style.Fill.BackgroundColor =
-                    touched.Contains(r) ? XLColor.NoColor : color;
+            ws.Range(r + 2, 1, r + 2, cols).Style.Fill.BackgroundColor =
+                addedRows.Contains(r) ? addedColor
+                : updatedRows.Contains(r) ? XLColor.NoColor
+                : untouchedColor;
         }
 
         if (isNew)

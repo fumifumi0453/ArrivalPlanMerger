@@ -43,7 +43,7 @@ $Config = @{
         @{ Column = '区分'; Operator = 'In'; Values = @('入荷', '追加') }
     )
 
-    # オーダー別フォルダの親フォルダ（この下に「オーダー番号」名のフォルダ）
+    # オーダー別フォルダの親フォルダ（この下に「オーダー番号：オーダー名」のフォルダを作る）
     OrderRootFolder  = 'C:\Work\入荷\オーダー'
     # オーダー別フォルダが無いとき作るか（$false ならスキップして警告）
     CreateOrderFolderIfMissing = $true
@@ -77,7 +77,7 @@ $Config = @{
     UntouchedRowColor = '#D9D9D9'
     # 状態が「新規」の行の背景色（'#RRGGBB'。'' なら色を付けない）
     AddedRowColor     = '#FFFF00'
-    # 同じ行とみなす列（@() なら全列一致で判定）
+    # 同じ行とみなす列（@() なら、入荷予定ファイルと新しいファイルの両方にある列すべてで判定）
     KeyColumns       = @('オーダー番号', '品番')
 
     # 入荷予定ファイルのバックアップ。各オーダーフォルダの backup に日時付きで保存し、
@@ -175,6 +175,26 @@ function Convert-ExcelToCsv([string]$ExcelPath, [string]$CsvPath) {
             [void]$ws.Range("1:$($Config.HeaderRow - 1)").EntireRow.Delete()
         }
 
+        # 12桁以上の整数は「標準」書式だと指数表記（例: 4.90123E+12）で表示され、CSV にもそのまま出てしまう。
+        # JAN コードなどが壊れないよう、そのセルだけ書式を「0」にしてから保存する
+        # （読み取り専用で開いていて上書き保存しないので、元のファイルは変わらない）
+        $ur = $ws.UsedRange
+        $vals = $ur.Value2
+        if ($vals -is [Array]) {
+            $r0 = $ur.Row; $c0 = $ur.Column
+            for ($r = 1; $r -le $vals.GetLength(0); $r++) {
+                for ($c = 1; $c -le $vals.GetLength(1); $c++) {
+                    $x = $vals[$r, $c]
+                    if ($x -is [double] -and [Math]::Abs($x) -ge 1e11 -and $x -eq [Math]::Floor($x)) {
+                        $cell = $ws.Cells.Item($r0 + $r - 1, $c0 + $c - 1)
+                        if ($cell.NumberFormat -eq 'General') { $cell.NumberFormat = '0' }
+                        Release-Com $cell
+                    }
+                }
+            }
+        }
+        Release-Com $ur
+
         # 6 = xlCSV（日本語環境では Shift_JIS、表示されている書式のまま出力される）
         $wb.SaveAs($CsvPath, 6)
     }
@@ -187,11 +207,41 @@ function Convert-ExcelToCsv([string]$ExcelPath, [string]$CsvPath) {
 # ---------------------------------------------------------------------
 # 入荷予定ファイル（Excel）の読み書き
 # ---------------------------------------------------------------------
+# 入荷予定の表のシート。PlanSheetName と同じ名前のシートがあればそれ、無ければ先頭のシート
+# （Excel で「シートの挿入」をすると新しいシートは左側に入るので、先頭のシートとは限らない）
+function Get-PlanSheet($Workbook) {
+    if ($Config.PlanSheetName) {
+        try { return $Workbook.Worksheets.Item($Config.PlanSheetName) } catch { }
+    }
+    return $Workbook.Worksheets.Item(1)
+}
+
+# 入荷予定ファイルの、文字列でないセル（手で入力した数値や日付）を、画面の表示に近い文字列にする
+#   「標準」書式の整数 → 全桁（12桁以上でも指数表記にしない）
+#   それ以外の書式     → セルの表示（日付なら 2026/12/01 など）
+function Format-PlanCell($Sheet, [int]$Row, [int]$Col, [double]$Value) {
+    $cell = $Sheet.Cells.Item($Row, $Col)
+    try {
+        if ($cell.NumberFormat -eq 'General') {
+            if ($Value -eq [Math]::Floor($Value) -and [Math]::Abs($Value) -lt 1e15) { return ([decimal]$Value).ToString() }
+            return $Value.ToString()
+        }
+        if (-not $script:PlanColumnsFitted) {
+            # 列幅が狭いと表示が #### になるので、読む前に列幅を合わせる（読み取り専用なので保存はしない）
+            [void]$Sheet.UsedRange.Columns.AutoFit()
+            $script:PlanColumnsFitted = $true
+        }
+        return [string]$cell.Text
+    }
+    finally { Release-Com $cell }
+}
+
 function Read-PlanXlsx([string]$Path) {
     $wb = $null; $ws = $null; $range = $null
+    $script:PlanColumnsFitted = $false
     try {
         $wb = $script:Excel.Workbooks.Open($Path, 0, $true)
-        $ws = $wb.Worksheets.Item(1)
+        $ws = Get-PlanSheet $wb
         $ur = $ws.UsedRange
         $lastRow = $ur.Row + $ur.Rows.Count - 1
         $lastCol = $ur.Column + $ur.Columns.Count - 1
@@ -217,6 +267,15 @@ function Read-PlanXlsx([string]$Path) {
         # 末尾の空の見出しは捨てる
         while ($cols.Count -gt 0 -and $cols[-1] -eq '') { $cols = @($cols[0..($cols.Count - 2)]) }
 
+        # 1行目が空なのにデータがあるときは止める（そのまま進むと、既存の行を消してしまう）
+        if ($cols.Count -eq 0) {
+            foreach ($x in $v) {
+                if ($null -ne $x -and ([string]$x).Trim() -ne '') {
+                    throw "入荷予定ファイルのシート「$($ws.Name)」の1行目（見出し行）が空です。1行目に見出しを入れてください: $Path"
+                }
+            }
+        }
+
         $rows = New-Object System.Collections.ArrayList
         $blankRows = New-Object System.Collections.Generic.List[int]   # 飛ばした空行のシート上の行番号
         $lastDataRow = 1
@@ -224,7 +283,10 @@ function Read-PlanXlsx([string]$Path) {
             $obj = [ordered]@{}
             $empty = $true
             for ($c = 0; $c -lt $cols.Count; $c++) {
-                $s = [string]$v[($r + $base), ($c + $base)]
+                $x = $v[($r + $base), ($c + $base)]
+                # 手で入力した数値・日付は Value2 だと数値（日付はシリアル値）なので、表示に近い文字列にする
+                if ($x -is [double]) { $s = Format-PlanCell $ws ($r + 1) ($c + 1) $x }
+                else                 { $s = [string]$x }
                 if ($s.Trim() -ne '') { $empty = $false }
                 $obj[$cols[$c]] = $s
             }
@@ -253,7 +315,9 @@ function ConvertTo-ExcelColor([string]$Html) {
 # $StatusCol     : 状態の列名。行の背景色はこの列の値で決める
 # $BlankRows     : 読み込むときに飛ばした空行のシート上の行番号
 # $StatusInserted: 状態の列を今回先頭に追加したか（既存ファイルなら列ごと挿入して書式もずらす）
-function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol, [int[]]$BlankRows, [bool]$StatusInserted) {
+# $InsertedLastUpdatedIdx: 最終更新日の列を今回追加したときはその位置（0始まり）、追加していなければ -1
+function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol, [int[]]$BlankRows, [bool]$StatusInserted,
+                       [int]$InsertedLastUpdatedIdx) {
     $wb = $null; $ws = $null; $range = $null
     $isNew = -not (Test-Path -LiteralPath $Path)
     try {
@@ -264,7 +328,7 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol
         } else {
             # 既存ファイルは値だけ書き換える（列幅や色などの書式は残る）
             $wb = $script:Excel.Workbooks.Open($Path)
-            $ws = $wb.Worksheets.Item(1)
+            $ws = Get-PlanSheet $wb
         }
 
         if (-not $isNew) {
@@ -283,6 +347,13 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol
             # 状態の列を今回追加したときは、シートにも列ごと挿入する（列幅などの書式もデータと一緒にずらす）
             if ($StatusInserted -and $Cols[0] -eq $StatusCol) {
                 [void]$ws.Range('A:A').EntireColumn.Insert()
+            }
+
+            # 最終更新日の列を今回追加したときも、列ごと挿入する（見出しのすぐ右に手で書いたメモの列を上書きしないため）
+            if ($InsertedLastUpdatedIdx -ge 0) {
+                $luCell = $ws.Cells.Item(1, $InsertedLastUpdatedIdx + 1)
+                [void]$luCell.EntireColumn.Insert()
+                Release-Com $luCell
             }
         }
 
@@ -383,9 +454,11 @@ function Get-UniquePath([string]$Path) {
     }
 }
 
-# 入荷予定ファイルを日時付きでバックアップし、古いものは世代数を超えた分を削除する
+# 入荷予定ファイルを日時付きでバックアップする。作ったファイルのパスを返す（バックアップしないときは $null）
+# 古い世代の整理は、受信ファイルの処理が成功したときに Remove-OldBackups で行う
+# （失敗した回のバックアップで世代が埋まり、古い世代が消えないようにするため）
 function Backup-Plan([string]$PlanPath) {
-    if ($Config.BackupGenerations -le 0) { return }
+    if ($Config.BackupGenerations -le 0) { return $null }
 
     $dir = Join-Path ([IO.Path]::GetDirectoryName($PlanPath)) $Config.BackupFolder
     [void][IO.Directory]::CreateDirectory($dir)
@@ -393,13 +466,25 @@ function Backup-Plan([string]$PlanPath) {
     $ext  = [IO.Path]::GetExtension($PlanPath)
     $dest = Get-UniquePath (Join-Path $dir ("{0}_{1}{2}" -f $base, (Get-Date -Format 'yyyyMMdd_HHmmss'), $ext))
     [IO.File]::Copy($PlanPath, $dest)
+    return $dest
+}
 
-    # ファイル名の日時順で新しいものから世代数だけ残す
-    $olds = @([IO.Directory]::GetFiles($dir, "${base}_*$ext") |
-              Sort-Object { [IO.Path]::GetFileName($_) } -Descending -CaseSensitive |
-              Select-Object -Skip $Config.BackupGenerations)
-    foreach ($o in $olds) {
-        try { [IO.File]::Delete($o) } catch { }   # 消せないものは次回に回す
+# バックアップの古い世代を整理する。ファイル名の日時順で新しいものから世代数だけ残す
+function Remove-OldBackups($CreatedBackups) {
+    if ($Config.BackupGenerations -le 0) { return }
+    $base = [IO.Path]::GetFileNameWithoutExtension($Config.PlanFileName)
+    $ext  = [IO.Path]::GetExtension($Config.PlanFileName)
+    $dirs = @($CreatedBackups | ForEach-Object { [IO.Path]::GetDirectoryName($_) } | Sort-Object -Unique)
+    foreach ($dir in $dirs) {
+        try {
+            $olds = @([IO.Directory]::GetFiles($dir, "${base}_*$ext") |
+                      Sort-Object { [IO.Path]::GetFileName($_) } -Descending -CaseSensitive |
+                      Select-Object -Skip $Config.BackupGenerations)
+            foreach ($o in $olds) {
+                try { [IO.File]::Delete($o) } catch { }   # 消せないものは次回に回す
+            }
+        }
+        catch { }   # 整理できなくても処理には影響しない
     }
 }
 
@@ -453,6 +538,24 @@ function Undo-FileChanges {
     foreach ($folder in $ch.Folders) { [void]$script:ProcessedFolders.Remove($folder) }
     foreach ($moved in $ch.Moved) {
         try { [IO.File]::Delete($moved) } catch { }   # 残っても取り込み直したときに _2 が付くだけ
+    }
+    # この回のバックアップは、変更前と同じ内容なので消す（世代を無駄に使わないため）
+    foreach ($backup in $ch.Backups) {
+        try { [IO.File]::Delete($backup) } catch { }
+    }
+    # この回で新しく作ったオーダー別フォルダは、中にファイルが残っていなければ消す
+    # （残しておくと、次の実行でそのオーダーが来なかったときに【完納】が付いてしまう）
+    foreach ($folder in $ch.CreatedFolders) {
+        try {
+            if ([IO.Directory]::Exists($folder) -and
+                @([IO.Directory]::GetFiles($folder, '*', [IO.SearchOption]::AllDirectories)).Count -eq 0) {
+                [IO.Directory]::Delete($folder, $true)
+                foreach ($key in @($script:OrderFolders.Keys)) {
+                    if ($script:OrderFolders[$key] -eq $folder) { $script:OrderFolders.Remove($key) }
+                }
+            }
+        }
+        catch { }   # 消せなくても次の実行には影響しない
     }
     if ($ok -and $ch.Plans.Count -gt 0) {
         Write-Log "このファイルで変更した入荷予定ファイル $($ch.Plans.Count) 件を元に戻しました。次の実行で取り込み直します。"
@@ -511,7 +614,8 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
         $planCols = @($plan.Cols)
         $blankRows = @($plan.BlankRows)
         foreach ($r in $plan.Rows) { [void]$planRows.Add($r) }
-        Backup-Plan $PlanPath
+        $backup = Backup-Plan $PlanPath
+        if ($backup) { $script:Changes.Backups.Add($backup) }
     }
     elseif (Test-Path -LiteralPath $csvPath) {
         # 以前の CSV 版の入荷予定ファイルがあれば、その内容を引き継いで Excel にする
@@ -529,7 +633,9 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
 
     # 最終更新日の列が無ければ最後の列に追加する
     $lastCol = $Config.LastUpdatedColumn
+    $lastUpdatedInserted = $false
     if ($planCols -notcontains $lastCol) {
+        $lastUpdatedInserted = $true
         $planCols += $lastCol
         foreach ($r in $planRows) { $r | Add-Member -NotePropertyName $lastCol -NotePropertyValue '' -Force }
     }
@@ -558,9 +664,21 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
         if ($planCols -notcontains $k) { throw "入荷予定ファイルにキー列「$k」がありません: $PlanPath" }
     }
 
+    # キーが空の行（例: 品番が空）は、どれも同じキーになって1行にまとめられてしまうので、照合に使わない
+    #   KeyColumns を指定したとき : キー列のどれか1つでも空なら「キーが空」
+    #   KeyColumns が空のとき     : 共通の列がすべて空なら「キーが空」
+    $keyColumnsGiven = @($Config.KeyColumns).Count -gt 0
+    $isKeyEmpty = {
+        param($Row)
+        $empties = @($keyCols | Where-Object { [string]::IsNullOrWhiteSpace([string]$Row.$_) }).Count
+        if ($keyColumnsGiven) { $empties -gt 0 } else { $empties -eq $keyCols.Count }
+    }
+
     # 既存行のキー → 行番号の一覧（同じキーの行が複数あれば全部。ハッシュテーブルは大文字・小文字を区別しない）
     $index = @{}
+    $emptyKeyRows = 0
     for ($i = 0; $i -lt $planRows.Count; $i++) {
+        if (& $isKeyEmpty $planRows[$i]) { $emptyKeyRows++; continue }
         $k = Get-RowKey $planRows[$i] $keyCols
         if (-not $index.ContainsKey($k)) { $index[$k] = New-Object System.Collections.Generic.List[int] }
         $index[$k].Add($i)
@@ -569,10 +687,14 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
     if ($dupKeys -gt 0) {
         Write-Log "  [警告] 入荷予定ファイルに同じキーの行があります（$dupKeys 件）。同じキーの行はすべて上書きします: $PlanPath"
     }
+    if ($emptyKeyRows -gt 0) {
+        Write-Log "  [警告] 入荷予定ファイルにキー列（$($keyCols -join '・')）が空の行があります（$emptyKeyRows 行）。これらの行は上書きしません: $PlanPath"
+    }
 
     $now = Get-Date -Format $Config.LastUpdatedFormat
-    $added = 0; $updated = 0
+    $added = 0; $updated = 0; $skippedEmptyKey = 0
     foreach ($n in $NewRows) {
+        if (& $isKeyEmpty $n) { $skippedEmptyKey++; continue }
         $key = Get-RowKey $n $keyCols
 
         if ($index.ContainsKey($key)) {
@@ -600,19 +722,24 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
             $added++
         }
     }
+    if ($skippedEmptyKey -gt 0) {
+        Write-Log "  [警告] キー列（$($keyCols -join '・')）が空の行は取り込みません: $skippedEmptyKey 行"
+    }
 
     # 状態の列（この実行の中で先に取り込んだ別のExcelの分も含めて判定する）
     #   追加した行       → 「新規」
     #   上書きした行     → 空（「新規」も消す）
     #   更新しなかった行 → 「完納」
     for ($i = 0; $i -lt $planRows.Count; $i++) {
-        $k = Get-RowKey $planRows[$i] $keyCols
-        if ($Run.Added.Contains($k))       { $planRows[$i].$statusCol = $Config.NewText }
-        elseif ($Run.Updated.Contains($k)) { $planRows[$i].$statusCol = '' }
-        else                               { $planRows[$i].$statusCol = $Config.CompletedText }
+        $k = if (& $isKeyEmpty $planRows[$i]) { '' } else { Get-RowKey $planRows[$i] $keyCols }
+        if ($k -ne '' -and $Run.Added.Contains($k))       { $planRows[$i].$statusCol = $Config.NewText }
+        elseif ($k -ne '' -and $Run.Updated.Contains($k)) { $planRows[$i].$statusCol = '' }
+        else                                              { $planRows[$i].$statusCol = $Config.CompletedText }
     }
 
-    Save-PlanXlsx $PlanPath $planCols $planRows $statusCol $blankRows $statusInserted
+    # 最終更新日の列を今回追加したときは、その位置（状態の列を追加した後の並びで数える）
+    $luIdx = if ($lastUpdatedInserted) { [Array]::IndexOf([string[]]$planCols, [string]$lastCol) } else { -1 }
+    Save-PlanXlsx $PlanPath $planCols $planRows $statusCol $blankRows $statusInserted $luIdx
     return @($added, $updated)
 }
 
@@ -729,9 +856,27 @@ function Invoke-OneExcel([string]$ExcelPath) {
 #  ・オーダー名が違うフォルダや、以前の形式（「番号」だけ、「番号__名前」、「[番号]名前」）のフォルダがあれば、名前を付け直して使う
 # ---------------------------------------------------------------------
 function Get-OrderFolder([string]$Order, [string]$Name) {
+    $desiredName = (Get-SafeName ($Config.OrderFolderNameFormat.Replace('{order}', $Order).Replace('{name}', $Name))).Trim()
+
+    # 同じ実行の中で既に使ったフォルダがあれば、そのまま使う
+    # （受信ファイルごとにオーダー名が違っても、実行の途中でフォルダ名を変えない。変えると先に取り込んだ行が「完納」になる）
+    if ($script:OrderFolders.ContainsKey($Order) -and [IO.Directory]::Exists($script:OrderFolders[$Order])) {
+        $used = $script:OrderFolders[$Order]
+        if ([IO.Path]::GetFileName($used) -ne $desiredName) {
+            Write-Log "  [警告] オーダー $Order のオーダー名が、先に取り込んだ受信ファイルと違います。この実行の間は $([IO.Path]::GetFileName($used)) のまま使います（$desiredName）"
+        }
+        return $used
+    }
+
+    $folder = Find-OrderFolder $Order $desiredName
+    if ($folder) { $script:OrderFolders[$Order] = $folder }
+    return $folder
+}
+
+function Find-OrderFolder([string]$Order, [string]$DesiredName) {
     $orderPart = Get-SafeName $Order
     $fmt = $Config.OrderFolderNameFormat
-    $desiredName = (Get-SafeName ($fmt.Replace('{order}', $Order).Replace('{name}', $Name))).Trim()
+    $desiredName = $DesiredName
     $desired = Join-Path $Config.OrderRootFolder $desiredName
     if ([IO.Directory]::Exists($desired)) { return $desired }
 
@@ -789,6 +934,7 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
         return $null
     }
     [void][IO.Directory]::CreateDirectory($desired)
+    $script:Changes.CreatedFolders.Add($desired)
     Write-Log "  フォルダ作成: $desired"
     return $desired
 }
@@ -846,6 +992,26 @@ function Complete-MissingOrders {
 # ---------------------------------------------------------------------
 $configErrors = New-Object System.Collections.Generic.List[string]
 function Assert-Config([bool]$Ok, [string]$Message) { if (-not $Ok) { $configErrors.Add($Message) } }
+
+# 知らない項目名（打ち間違い）は止める。黙って無視すると既定値（空）のまま動いてしまう
+$knownKeys = @('InputFolder', 'ProcessedFolder', 'SheetName', 'HeaderRow', 'OutputColumns', 'OrderNoColumn',
+    'OrderNameColumn', 'RowFilters', 'OrderRootFolder', 'CreateOrderFolderIfMissing', 'OrderFolderNameFormat',
+    'CompleteMissingOrders', 'CompletedFolderPrefix', 'OldFolder', 'PlanFileName', 'PlanSheetName',
+    'LastUpdatedColumn', 'LastUpdatedFormat', 'StatusColumn', 'NewText', 'CompletedText', 'UntouchedRowColor',
+    'AddedRowColor', 'KeyColumns', 'BackupGenerations', 'BackupFolder', 'LogRetentionDays', 'LogMaxSizeKB')
+foreach ($k in $Config.Keys) {
+    Assert-Config ($knownKeys -contains $k) "知らない項目「$k」があります。項目名の打ち間違いではありませんか。"
+}
+foreach ($k in $knownKeys) {
+    Assert-Config ($Config.ContainsKey($k)) "項目「$k」がありません。"
+}
+$operators = @('Equals', 'NotEquals', 'Contains', 'NotContains', 'In', 'NotIn', 'Empty', 'NotEmpty', 'Regex')
+foreach ($rf in @($Config.RowFilters)) {
+    foreach ($k in $rf.Keys) {
+        Assert-Config (@('Column', 'Operator', 'Value', 'Values') -contains $k) "RowFilters に知らない項目「$k」があります。"
+    }
+    Assert-Config ($operators -contains $rf.Operator) "RowFilters の Operator「$($rf.Operator)」は使えません。使えるのは $($operators -join ' / ') です。"
+}
 
 Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.InputFolder)) 'InputFolder が空です。'
 Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.ProcessedFolder)) 'ProcessedFolder が空です。受信ファイルを処理済フォルダへ移動しないと、次の実行で同じファイルを取り込み直して「新規」が消えるため、必ず指定してください。'
@@ -913,12 +1079,19 @@ catch {
 # 受信ファイルの一覧（フォルダ名・ファイル名に [ ] があってもよいよう -LiteralPath を使う）
 # ---------------------------------------------------------------------
 # 受信ファイルはファイル名の順に読み込む
-# エクスプローラーの「名前」順と同じく、数字は数値として比べる（入荷2.xlsx → 入荷10.xlsx の順）
-# 数字の並びを20桁にそろえたキーで並べる（例: 入荷2 → 入荷00000000000000000002）
-$naturalKey = { [regex]::Replace($_.Name, '\d+', { param($m) $m.Value.PadLeft(20, '0') }).ToUpperInvariant() }
-$files = @(Get-ChildItem -LiteralPath $Config.InputFolder -Filter '*.xlsx' -File |
-           Where-Object { -not $_.Name.StartsWith('~$') } |   # Excel のロックファイルを除外
-           Sort-Object $naturalKey -CaseSensitive)
+# 数字は数値として比べる（入荷2.xlsx → 入荷10.xlsx の順。エクスプローラーの「名前」順に近い並び）
+# 半角数字の並びを20桁にそろえたキーを、大文字・小文字を区別しない文字コード順で並べる（C#版と同じ並び）
+function Get-NaturalSortKey([string]$Name) { [regex]::Replace($Name, '[0-9]+', { param($m) $m.Value.PadLeft(20, '0') }) }
+$fileList = New-Object 'System.Collections.Generic.List[object]'
+foreach ($fi in @(Get-ChildItem -LiteralPath $Config.InputFolder -Filter '*.xlsx' -File |
+                  Where-Object { -not $_.Name.StartsWith('~$') })) {   # Excel のロックファイルを除外
+    $fileList.Add($fi)
+}
+$fileList.Sort([Comparison[object]] {
+    param($a, $b)
+    [StringComparer]::OrdinalIgnoreCase.Compare((Get-NaturalSortKey $a.Name), (Get-NaturalSortKey $b.Name))
+})
+$files = @($fileList)
 
 if ($files.Count -eq 0) {
     Write-Log '処理対象の Excel がありません。'
@@ -932,6 +1105,8 @@ $completeErrors = 0
 $script:ProcessedFolders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 # 入荷予定ファイルごとの、今回の実行で追加・上書きした行
 $script:RunStates = @{}
+# オーダー番号 → 今回の実行で使ったオーダー別フォルダ（実行の途中でフォルダ名を変えないため）
+$script:OrderFolders = @{}
 Start-Excel
 try {
 foreach ($f in $files) {
@@ -941,6 +1116,8 @@ foreach ($f in $files) {
         Snaps   = @{}   # 入荷予定ファイル → 処理前の実行中の状態（無かったときは $null）
         Folders = New-Object System.Collections.Generic.List[string]   # 今回分割ファイルを作ったフォルダに加えたもの
         Moved   = New-Object System.Collections.Generic.List[string]   # old フォルダへ移動した分割CSV
+        Backups = New-Object System.Collections.Generic.List[string]   # 作ったバックアップ（元に戻すときは消す）
+        CreatedFolders = New-Object System.Collections.Generic.List[string]   # 新しく作ったオーダー別フォルダ
     }
     try {
         Invoke-OneExcel $f.FullName
@@ -949,6 +1126,9 @@ foreach ($f in $files) {
         [void][IO.Directory]::CreateDirectory($Config.ProcessedFolder)
         $dest = Join-Path $Config.ProcessedFolder ('{0}_{1}{2}' -f $f.BaseName, (Get-Date -Format 'yyyyMMdd_HHmmss'), $f.Extension)
         Move-Item -LiteralPath $f.FullName -Destination (Get-UniquePath $dest)
+
+        # 成功したので、バックアップの古い世代を整理する
+        Remove-OldBackups $script:Changes.Backups
     }
     catch {
         $errors++
@@ -956,7 +1136,8 @@ foreach ($f in $files) {
         # このファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
         # 途中までマージしていると、そのとき今回追加した行が「上書き」と判定されて「新規」が消えるので、元に戻す
         $ch = $script:Changes
-        if ($ch.Plans.Count -gt 0 -or $ch.Folders.Count -gt 0 -or $ch.Moved.Count -gt 0) {
+        if ($ch.Plans.Count -gt 0 -or $ch.Folders.Count -gt 0 -or $ch.Moved.Count -gt 0 -or
+            $ch.Backups.Count -gt 0 -or $ch.CreatedFolders.Count -gt 0) {
             if (-not (Undo-FileChanges)) {
                 Write-Log "[警告] $($f.Name) の変更を一部元に戻せませんでした。次の実行で取り込み直すと、上のオーダーで今回追加した行の「新規」が消えることがあります。"
             }

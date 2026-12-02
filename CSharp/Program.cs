@@ -54,9 +54,11 @@ public sealed class Settings
     public string StatusColumn { get; set; } = "状態";
     /// <summary>今回のマージで更新しなかった行の状態の列に入れる文字</summary>
     public string CompletedText { get; set; } = "完納";
-    /// <summary>今回のマージで更新しなかった行の背景色（"#RRGGBB"。空なら色を付けない）</summary>
+    /// <summary>今回のマージで新しく追加した行の状態の列に入れる文字（後で上書きされたら消す）</summary>
+    public string NewText { get; set; } = "新規";
+    /// <summary>状態が「完納」の行の背景色（"#RRGGBB"。空なら色を付けない）</summary>
     public string UntouchedRowColor { get; set; } = "#D9D9D9";
-    /// <summary>今回のマージで新しく追加した行の背景色（"#RRGGBB"。空なら色を付けない）</summary>
+    /// <summary>状態が「新規」の行の背景色（"#RRGGBB"。空なら色を付けない）</summary>
     public string AddedRowColor { get; set; } = "#FFFF00";
     /// <summary>同じ行とみなす列。空なら全列一致で判定</summary>
     public List<string> KeyColumns { get; set; } = new();
@@ -540,21 +542,20 @@ internal static class Program
             }
         }
 
-        // この実行の中で追加・上書きした行（先に取り込んだ別のExcelの分も含む）
-        var addedRows = new HashSet<int>();
-        var updatedRows = new HashSet<int>();
+        // 状態の列（この実行の中で先に取り込んだ別のExcelの分も含めて判定する）
+        //   追加した行       → 「新規」
+        //   上書きした行     → 空（「新規」も消す）
+        //   更新しなかった行 → 「完納」
         for (int i = 0; i < plan.Rows.Count; i++)
         {
             string k = KeyOf(plan.Rows[i]);
-            if (run.Added.Contains(k)) addedRows.Add(i);
-            else if (run.Updated.Contains(k)) updatedRows.Add(i);
+            plan.Rows[i][statusIdx] =
+                run.Added.Contains(k) ? s.NewText
+                : run.Updated.Contains(k) ? ""
+                : s.CompletedText;
         }
 
-        // 今回更新しなかった行は「完納」、更新した行は空にする
-        for (int i = 0; i < plan.Rows.Count; i++)
-            plan.Rows[i][statusIdx] = addedRows.Contains(i) || updatedRows.Contains(i) ? "" : s.CompletedText;
-
-        WritePlanXlsx(planPath, plan, s, addedRows, updatedRows);
+        WritePlanXlsx(planPath, plan, s, statusIdx);
         return (added, updated);
     }
 
@@ -621,8 +622,7 @@ internal static class Program
         return table;
     }
 
-    private static void WritePlanXlsx(string path, Table table, Settings s,
-                                      HashSet<int> addedRows, HashSet<int> updatedRows)
+    private static void WritePlanXlsx(string path, Table table, Settings s, int statusIdx)
     {
         string sheetName = s.PlanSheetName;
         // 既存ファイルがあれば開いて値だけ書き換える（列幅や色などの書式は残る）
@@ -652,17 +652,18 @@ internal static class Program
         if (oldLastRow > rows)
             ws.Rows(rows + 1, oldLastRow).Delete();
 
-        // 行の背景色: 追加した行 = 黄色 / 上書きした行 = 色なし / 更新しなかった行 = グレー
+        // 行の背景色は状態の列で決める: 「新規」= 黄色 / 「完納」= グレー / それ以外 = 色なし
         XLColor ToColor(string html) =>
             string.IsNullOrWhiteSpace(html) ? XLColor.NoColor : XLColor.FromHtml(html);
-        var addedColor = ToColor(s.AddedRowColor);
-        var untouchedColor = ToColor(s.UntouchedRowColor);
+        var newColor = ToColor(s.AddedRowColor);
+        var completedColor = ToColor(s.UntouchedRowColor);
         for (int r = 0; r < table.Rows.Count; r++)
         {
+            string status = statusIdx < table.Rows[r].Count ? table.Rows[r][statusIdx] : "";
             ws.Range(r + 2, 1, r + 2, cols).Style.Fill.BackgroundColor =
-                addedRows.Contains(r) ? addedColor
-                : updatedRows.Contains(r) ? XLColor.NoColor
-                : untouchedColor;
+                status == s.NewText ? newColor
+                : status == s.CompletedText ? completedColor
+                : XLColor.NoColor;
         }
 
         if (isNew)

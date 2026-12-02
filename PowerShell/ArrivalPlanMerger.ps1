@@ -64,12 +64,16 @@ $Config = @{
     # 最後の列に追加する最終更新日（行を追加・上書きしたときに現在時刻を入れる）
     LastUpdatedColumn = '最終更新日'
     LastUpdatedFormat = 'yyyy/MM/dd HH:mm:ss'
-    # 先頭の列に追加する状態の列。今回のマージで更新しなかった行に CompletedText を入れ、更新した行は空にする
+    # 先頭の列に追加する状態の列
+    #   新しく追加した行     → NewText（後で上書きされたら消す）
+    #   上書きした行         → 空
+    #   今回更新しなかった行 → CompletedText
     StatusColumn     = '状態'
+    NewText          = '新規'
     CompletedText    = '完納'
-    # 今回のマージで更新しなかった行の背景色（'#RRGGBB'。'' なら色を付けない）
+    # 状態が「完納」の行の背景色（'#RRGGBB'。'' なら色を付けない）
     UntouchedRowColor = '#D9D9D9'
-    # 今回のマージで新しく追加した行の背景色（'#RRGGBB'。'' なら色を付けない）
+    # 状態が「新規」の行の背景色（'#RRGGBB'。'' なら色を付けない）
     AddedRowColor     = '#FFFF00'
     # 同じ行とみなす列（@() なら全列一致で判定）
     KeyColumns       = @('オーダー番号', '品番')
@@ -239,8 +243,8 @@ function ConvertTo-ExcelColor([string]$Html) {
            [Convert]::ToInt32($hex.Substring(4, 2), 16) * 65536
 }
 
-# $RowState: 行番号 → 'added'（追加）/ 'updated'（上書き）。無い行は「今回更新しなかった行」
-function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [hashtable]$RowState) {
+# $StatusCol: 状態の列名。行の背景色はこの列の値で決める
+function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol) {
     $wb = $null; $ws = $null; $range = $null
     $isNew = -not (Test-Path -LiteralPath $Path)
     try {
@@ -280,14 +284,18 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [hashtable]$RowSta
             [void]$ws.Range("$($n + 1):$oldLastRow").EntireRow.Delete()
         }
 
-        # 行の背景色: 追加した行 = 黄色 / 上書きした行 = 色なし / 更新しなかった行 = グレー
+        # 行の背景色は状態の列で決める: 「新規」= 黄色 / 「完納」= グレー / それ以外 = 色なし
         # COM の呼び出し回数を減らすため、同じ状態が続く行はまとめて塗る
         $colors = @{
             added     = ConvertTo-ExcelColor $Config.AddedRowColor
             updated   = $null
             untouched = ConvertTo-ExcelColor $Config.UntouchedRowColor
         }
-        $stateOf = { param($i) if ($RowState.ContainsKey($i)) { $RowState[$i] } else { 'untouched' } }
+        $stateOf = {
+            param($i)
+            $v = [string]$rowList[$i].$StatusCol
+            if ($v -ceq $Config.NewText) { 'added' } elseif ($v -ceq $Config.CompletedText) { 'untouched' } else { 'updated' }
+        }
         $start = 0
         for ($r = 1; $r -le $rowList.Count; $r++) {
             if ($r -lt $rowList.Count -and (& $stateOf $r) -eq (& $stateOf $start)) { continue }
@@ -504,20 +512,18 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
         }
     }
 
-    # この実行の中で追加・上書きした行（先に取り込んだ別のExcelの分も含む）
-    $rowState = @{}   # 行番号 → 'added' / 'updated'
+    # 状態の列（この実行の中で先に取り込んだ別のExcelの分も含めて判定する）
+    #   追加した行       → 「新規」
+    #   上書きした行     → 空（「新規」も消す）
+    #   更新しなかった行 → 「完納」
     for ($i = 0; $i -lt $planRows.Count; $i++) {
         $k = Get-RowKey $planRows[$i] $keyCols
-        if ($Run.Added.Contains($k))       { $rowState[$i] = 'added' }
-        elseif ($Run.Updated.Contains($k)) { $rowState[$i] = 'updated' }
+        if ($Run.Added.Contains($k))       { $planRows[$i].$statusCol = $Config.NewText }
+        elseif ($Run.Updated.Contains($k)) { $planRows[$i].$statusCol = '' }
+        else                               { $planRows[$i].$statusCol = $Config.CompletedText }
     }
 
-    # 今回更新しなかった行は「完納」、更新した行は空にする
-    for ($i = 0; $i -lt $planRows.Count; $i++) {
-        $planRows[$i].$statusCol = if ($rowState.ContainsKey($i)) { '' } else { $Config.CompletedText }
-    }
-
-    Save-PlanXlsx $PlanPath $planCols $planRows $rowState
+    Save-PlanXlsx $PlanPath $planCols $planRows $statusCol
     return @($added, $updated)
 }
 

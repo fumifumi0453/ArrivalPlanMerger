@@ -23,8 +23,10 @@
   // オーダー番号に _ を使うので、区切りは __（アンダーバー2つ）
   // オーダー番号だけのフォルダなど、同じ番号の既存フォルダは自動でこの名前に付け直す
   "OrderFolderNameFormat": "{order}__{name}",
-  // 今回分割ファイルが作られなかったオーダーは、入荷予定ファイルの全行を完納にする
+  // 今回分割ファイルが作られなかったオーダーは、フォルダ名の前に CompletedFolderPrefix を付ける（中のファイルは操作しない）
+  // 完納になったオーダーがまた来たら、印を外して使う
   "CompleteMissingOrders": true,
+  "CompletedFolderPrefix": "完納_",
   "SplitFileNameFormat": "{order}_{timestamp}.csv",
 
   // 入荷予定ファイル（Excel）。同じ名前の .csv が既にあれば、初回にその内容を引き継ぐ

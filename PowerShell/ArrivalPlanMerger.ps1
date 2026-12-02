@@ -50,8 +50,10 @@ $Config = @{
     # オーダー番号に _ を使うので、区切りは __（アンダーバー2つ）
     # オーダー番号だけのフォルダなど、同じ番号の既存フォルダは自動でこの名前に付け直す
     OrderFolderNameFormat = '{order}__{name}'
-    # 今回分割ファイルが作られなかったオーダーは、入荷予定ファイルの全行を完納にする
+    # 今回分割ファイルが作られなかったオーダーは、フォルダ名の前に CompletedFolderPrefix を付ける（中のファイルは操作しない）
+    # 完納になったオーダーがまた来たら、印を外して使う
     CompleteMissingOrders = $true
+    CompletedFolderPrefix = '完納_'
     # マージに使った分割CSVの移動先（相対パスなら各オーダーフォルダの中）
     OldFolder        = 'old'
 
@@ -547,15 +549,25 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
     $a = $fmt.IndexOf('{order}'); $b = $fmt.IndexOf('{name}')
     $sep = if ($a -ge 0 -and $b -gt $a + 7) { $fmt.Substring($a + 7, $b - $a - 7) } else { '__' }
 
-    # 同じオーダー番号の既存フォルダ（「番号」または「番号__…」。番号だけのフォルダを優先）
+    # 完納の印を外したフォルダ名
+    $prefix = $Config.CompletedFolderPrefix
+    $strip = {
+        param($n)
+        if ($n.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $n.Substring($prefix.Length) } else { $n }
+    }
+
+    # 同じオーダー番号の既存フォルダ（「番号」または「番号__…」。完納になったフォルダも含む）
     # オーダー番号に _ を含むので、区切りまで一致したものだけを同じオーダーとみなす
+    # 完納になったオーダーがまた来たら、完納の印を外して使う
+    # 並び順: 完納でないフォルダ → オーダー番号だけのフォルダ を優先
     $existing = @()
     if ([IO.Directory]::Exists($Config.OrderRootFolder)) {
         $existing = @([IO.Directory]::GetDirectories($Config.OrderRootFolder) | Where-Object {
-                $n = [IO.Path]::GetFileName($_)
+                $n = & $strip ([IO.Path]::GetFileName($_))
                 $n.Equals($orderPart, [StringComparison]::OrdinalIgnoreCase) -or
                 $n.StartsWith($orderPart + $sep, [StringComparison]::OrdinalIgnoreCase)
-            } | Sort-Object { if ([IO.Path]::GetFileName($_) -eq $orderPart) { 0 } else { 1 } })
+            } | Sort-Object @{ Expression = { $f = [IO.Path]::GetFileName($_); if ($f -eq (& $strip $f)) { 0 } else { 1 } } },
+                            @{ Expression = { if ((& $strip ([IO.Path]::GetFileName($_))) -eq $orderPart) { 0 } else { 1 } } })
     }
 
     if ($existing.Count -gt 1) {
@@ -587,52 +599,36 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
 }
 
 # ---------------------------------------------------------------------
-# ⑧ 分割ファイルが作られなかったオーダーを完納にする
+# ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に「完納」を付ける
+#    （フォルダの中のファイルは操作しない）
 # ---------------------------------------------------------------------
 function Complete-MissingOrders {
     if (-not [IO.Directory]::Exists($Config.OrderRootFolder)) { return }
 
+    $prefix = $Config.CompletedFolderPrefix
     $count = 0
     foreach ($folder in @([IO.Directory]::GetDirectories($Config.OrderRootFolder) | Sort-Object)) {
         if ($script:ProcessedFolders.Contains([IO.Path]::GetFullPath($folder).TrimEnd('\', '/'))) { continue }
-        $planPath = Join-Path $folder $Config.PlanFileName
-        if (-not [IO.File]::Exists($planPath)) { continue }
 
+        $name = [IO.Path]::GetFileName($folder)
+        if ($name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }   # 完納済み
+
+        $dest = Join-Path $Config.OrderRootFolder ($prefix + $name)
+        if ([IO.Directory]::Exists($dest)) {
+            Write-Log "[警告] 同じ名前のフォルダがあるため完納にできません: $([IO.Path]::GetFileName($dest))"
+            continue
+        }
         try {
-            if (Complete-Plan $planPath) {
-                $count++
-                Write-Log "完納にしました: $([IO.Path]::GetFileName($folder))"
-            }
+            [IO.Directory]::Move($folder, $dest)
+            $count++
+            Write-Log "完納: $name → $([IO.Path]::GetFileName($dest))"
         }
         catch {
-            Write-Log "[エラー] 完納処理に失敗: $([IO.Path]::GetFileName($folder)): $($_.Exception.Message)"
+            # 中のファイルを開いているなどでフォルダ名を変えられないとき
+            Write-Log "[エラー] フォルダ名を変更できないため完納にできません: $name ($($_.Exception.Message))"
         }
     }
     Write-Log "分割ファイルが無かったオーダーの完納処理: $count 件"
-}
-
-# 入荷予定ファイルの全行を完納にする。変更が無ければ保存せず $false を返す
-function Complete-Plan([string]$PlanPath) {
-    $plan = Read-PlanXlsx $PlanPath
-    $planRows = $plan.Rows
-    if ($planRows.Count -eq 0) { return $false }
-    $planCols = @($plan.Cols)
-
-    $statusCol = $Config.StatusColumn
-    if ($planCols -notcontains $statusCol) {
-        $planCols = @($statusCol) + $planCols
-        foreach ($r in $planRows) { $r | Add-Member -NotePropertyName $statusCol -NotePropertyValue '' -Force }
-    }
-
-    $notDone = @($planRows | Where-Object { [string]$_.$statusCol -ne $Config.CompletedText })
-    if ($notDone.Count -eq 0) { return $false }
-
-    if ($Config.BackupPlanFile) { Copy-Item -LiteralPath $PlanPath -Destination "$PlanPath.bak" -Force }
-    foreach ($r in $planRows) { $r.$statusCol = $Config.CompletedText }
-
-    # 最終更新日は変えない。全行「今回更新しなかった行」の色にする
-    Save-PlanXlsx $PlanPath $planCols $planRows @{}
-    return $true
 }
 
 # =====================================================================

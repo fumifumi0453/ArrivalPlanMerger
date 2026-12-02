@@ -32,8 +32,10 @@ public sealed class Settings
     public bool CreateOrderFolderIfMissing { get; set; } = true;
     /// <summary>オーダー別フォルダ名の形式。{order} と {name} が使える（オーダー番号に _ を使うので区切りは __）</summary>
     public string OrderFolderNameFormat { get; set; } = "{order}__{name}";
-    /// <summary>今回の実行で分割ファイルが作られなかったオーダーの入荷予定ファイルを、すべて完納にするか</summary>
+    /// <summary>今回の実行で分割ファイルが作られなかったオーダーのフォルダ名の前に、完納の印を付けるか</summary>
     public bool CompleteMissingOrders { get; set; } = true;
+    /// <summary>完納にしたフォルダ名の前に付ける文字</summary>
+    public string CompletedFolderPrefix { get; set; } = "完納_";
     /// <summary>分割CSVのファイル名。{order} と {timestamp} が使える</summary>
     public string SplitFileNameFormat { get; set; } = "{order}_{timestamp}.csv";
     /// <summary>マージに使った分割CSVの移動先。フォルダ名だけなら各オーダーフォルダの中、パス指定ならカレントフォルダ基準</summary>
@@ -276,18 +278,25 @@ internal static class Program
         // 番号と名前の区切り（形式の {order} と {name} の間の文字。既定は __）
         string sep = FolderSeparator(s.OrderFolderNameFormat);
 
-        // 同じオーダー番号の既存フォルダ（「番号」または「番号__…」）
+        // 完納の印を外したフォルダ名
+        string StripCompleted(string n) =>
+            n.StartsWith(s.CompletedFolderPrefix, StringComparison.OrdinalIgnoreCase)
+                ? n.Substring(s.CompletedFolderPrefix.Length) : n;
+
+        // 同じオーダー番号の既存フォルダ（「番号」または「番号__…」。完納になったフォルダも含む）
         // オーダー番号に _ を含むので、区切りまで一致したものだけを同じオーダーとみなす
+        // 完納になったオーダーがまた来たら、完納の印を外して使う
         var existing = Directory.Exists(s.OrderRootFolder)
             ? Directory.GetDirectories(s.OrderRootFolder)
                 .Where(d =>
                 {
-                    string n = Path.GetFileName(d);
+                    string n = StripCompleted(Path.GetFileName(d));
                     return n.Equals(orderPart, StringComparison.OrdinalIgnoreCase)
                         || n.StartsWith(orderPart + sep, StringComparison.OrdinalIgnoreCase);
                 })
-                // オーダー番号だけのフォルダを優先する
-                .OrderBy(d => Path.GetFileName(d).Equals(orderPart, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                // 完納でないフォルダ、オーダー番号だけのフォルダを優先する
+                .OrderBy(d => Path.GetFileName(d) == StripCompleted(Path.GetFileName(d)) ? 0 : 1)
+                .ThenBy(d => StripCompleted(Path.GetFileName(d)).Equals(orderPart, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
                 .ToList()
             : new List<string>();
 
@@ -331,7 +340,8 @@ internal static class Program
     }
 
     // ---------------------------------------------------------------
-    // ⑧ 分割ファイルが作られなかったオーダーを完納にする
+    // ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に「完納」を付ける
+    //    （フォルダの中のファイルは操作しない）
     // ---------------------------------------------------------------
     private static void CompleteMissingOrders(Settings s, HashSet<string> processedFolders)
     {
@@ -341,121 +351,29 @@ internal static class Program
         foreach (var folder in Directory.GetDirectories(s.OrderRootFolder).OrderBy(d => d))
         {
             if (processedFolders.Contains(Path.GetFullPath(folder).TrimEnd('\\', '/'))) continue;
-            string planPath = Path.Combine(folder, s.PlanFileName);
-            if (!File.Exists(planPath)) continue;
 
+            string name = Path.GetFileName(folder);
+            if (name.StartsWith(s.CompletedFolderPrefix, StringComparison.OrdinalIgnoreCase)) continue; // 完納済み
+
+            string dest = Path.Combine(s.OrderRootFolder, s.CompletedFolderPrefix + name);
+            if (Directory.Exists(dest))
+            {
+                Log($"[警告] 同じ名前のフォルダがあるため完納にできません: {Path.GetFileName(dest)}");
+                continue;
+            }
             try
             {
-                if (CompletePlan(planPath, s))
-                {
-                    count++;
-                    Log($"完納にしました: {Path.GetFileName(folder)}");
-                }
+                Directory.Move(folder, dest);
+                count++;
+                Log($"完納: {name} → {Path.GetFileName(dest)}");
             }
             catch (Exception ex)
             {
-                Log($"[エラー] 完納処理に失敗: {Path.GetFileName(folder)}: {ex.Message}");
+                // 中のファイルを開いているなどでフォルダ名を変えられないとき
+                Log($"[エラー] フォルダ名を変更できないため完納にできません: {name} ({ex.Message})");
             }
         }
         Log($"分割ファイルが無かったオーダーの完納処理: {count} 件");
-    }
-
-    /// <summary>入荷予定ファイルの全行を完納にする。変更が無ければ保存せず false を返す</summary>
-    private static bool CompletePlan(string planPath, Settings s)
-    {
-        var plan = ReadPlanXlsx(planPath);
-        if (plan.Rows.Count == 0) return false;
-
-        int statusIdx = plan.IndexOf(s.StatusColumn);
-        if (statusIdx < 0)
-        {
-            plan.Header.Insert(0, s.StatusColumn);
-            foreach (var r in plan.Rows) r.Insert(0, "");
-            statusIdx = 0;
-        }
-        foreach (var r in plan.Rows)
-            while (r.Count < plan.Header.Count) r.Add("");
-
-        if (plan.Rows.All(r => r[statusIdx] == s.CompletedText)) return false;
-
-        if (s.BackupPlanFile)
-            File.Copy(planPath, planPath + ".bak", overwrite: true);
-        foreach (var r in plan.Rows) r[statusIdx] = s.CompletedText;
-
-        // 最終更新日は変えない。全行「今回更新しなかった行」の色にする
-        WritePlanXlsx(planPath, plan, s, new HashSet<int>(), new HashSet<int>());
-        return true;
-    }
-
-    // ---------------------------------------------------------------
-    // Excel 読み込み
-    // ---------------------------------------------------------------
-    private static Table ReadExcel(string path, string sheetName, int headerRow)
-    {
-        // Excelで開いたままでも読めるように共有モードで開く
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var wb = new XLWorkbook(fs);
-        var ws = string.IsNullOrWhiteSpace(sheetName) ? wb.Worksheet(1) : wb.Worksheet(sheetName);
-
-        var table = new Table();
-        var used = ws.RangeUsed();
-        if (used == null) return table;
-
-        int lastCol = used.LastColumn().ColumnNumber();
-        int lastRow = used.LastRow().RowNumber();
-
-        for (int c = 1; c <= lastCol; c++)
-            table.Header.Add(ws.Cell(headerRow, c).GetFormattedString().Trim());
-
-        for (int r = headerRow + 1; r <= lastRow; r++)
-        {
-            var row = new List<string>(lastCol);
-            for (int c = 1; c <= lastCol; c++)
-                row.Add(ws.Cell(r, c).GetFormattedString()); // 画面に見えている表示形式のまま取得
-            if (row.All(string.IsNullOrWhiteSpace)) continue; // 空行は無視
-            table.Rows.Add(row);
-        }
-        return table;
-    }
-
-    private static Table FilterRows(Table src, List<RowFilter> filters)
-    {
-        if (filters.Count == 0) return src;
-
-        var idx = filters.Select(f =>
-        {
-            int i = src.IndexOf(f.Column);
-            if (i < 0) throw new InvalidOperationException($"抽出条件の列「{f.Column}」がExcelに見つかりません。");
-            return i;
-        }).ToArray();
-
-        var dst = new Table();
-        dst.Header.AddRange(src.Header);
-        foreach (var row in src.Rows)
-        {
-            bool ok = true;
-            for (int k = 0; k < filters.Count && ok; k++)
-                ok = filters[k].IsMatch(idx[k] < row.Count ? row[idx[k]] : "");
-            if (ok) dst.Rows.Add(row);
-        }
-        return dst;
-    }
-
-    private static Table SelectColumns(Table src, List<string> columns)
-    {
-        var indexes = new List<int>();
-        foreach (var col in columns)
-        {
-            int idx = src.IndexOf(col);
-            if (idx < 0) throw new InvalidOperationException($"Excelに列「{col}」が見つかりません。");
-            indexes.Add(idx);
-        }
-
-        var dst = new Table();
-        dst.Header.AddRange(columns);
-        foreach (var row in src.Rows)
-            dst.Rows.Add(indexes.Select(i => i < row.Count ? row[i] : "").ToList());
-        return dst;
     }
 
     // ---------------------------------------------------------------

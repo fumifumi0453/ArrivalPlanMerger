@@ -47,9 +47,8 @@ $Config = @{
     # オーダー別フォルダが無いとき作るか（$false ならスキップして警告）
     CreateOrderFolderIfMissing = $true
     # オーダー別フォルダ名。{order} = オーダー番号, {name} = オーダー名
-    # オーダー番号に _ を使うので、区切りは __（アンダーバー2つ）
-    # オーダー番号だけのフォルダなど、同じ番号の既存フォルダは自動でこの名前に付け直す
-    OrderFolderNameFormat = '{order}__{name}'
+    # 同じオーダー番号の既存フォルダ（オーダー名が違う、以前の形式「番号」「番号__名前」など）は自動でこの名前に付け直す
+    OrderFolderNameFormat = '[{order}]{name}'
     # 今回分割ファイルが作られなかったオーダーは、フォルダ名の前に CompletedFolderPrefix を付ける（中のファイルは操作しない）
     # 完納になったオーダーがまた来たら、印を外して使う
     CompleteMissingOrders = $true
@@ -501,7 +500,7 @@ function Invoke-OneExcel([string]$ExcelPath) {
             if ($null -eq $name) { $name = '' }
         }
 
-        # ⑤ オーダー別フォルダ（オーダー番号__オーダー名）に移動する
+        # ⑤ オーダー別フォルダ（[オーダー番号]オーダー名）に移動する
         $folder = Get-OrderFolder $order $name
         if (-not $folder) { continue }
         [void]$script:ProcessedFolders.Add([IO.Path]::GetFullPath($folder).TrimEnd('\', '/'))
@@ -531,23 +530,21 @@ function Invoke-OneExcel([string]$ExcelPath) {
 
 # ---------------------------------------------------------------------
 # オーダー別フォルダを探す。無ければ作る。
-#  ・「オーダー番号__オーダー名」のフォルダがあればそれを使う
-#  ・オーダー番号だけのフォルダ（以前の形式）や、オーダー名が違うフォルダがあれば、名前を付け直して使う
+#  ・「[オーダー番号]オーダー名」のフォルダがあればそれを使う
+#  ・オーダー名が違うフォルダや、以前の形式（「番号」だけ、「番号__名前」）のフォルダがあれば、名前を付け直して使う
 # ---------------------------------------------------------------------
 function Get-OrderFolder([string]$Order, [string]$Name) {
     $orderPart = Get-SafeName $Order
-    if ([string]::IsNullOrWhiteSpace($Name)) {
-        $desiredName = $orderPart
-    } else {
-        $desiredName = Get-SafeName ($Config.OrderFolderNameFormat.Replace('{order}', $Order).Replace('{name}', $Name))
-    }
+    $fmt = $Config.OrderFolderNameFormat
+    $desiredName = (Get-SafeName ($fmt.Replace('{order}', $Order).Replace('{name}', $Name))).Trim()
     $desired = Join-Path $Config.OrderRootFolder $desiredName
     if ([IO.Directory]::Exists($desired)) { return $desired }
 
-    # 番号と名前の区切り（形式の {order} と {name} の間の文字。既定は __）
-    $fmt = $Config.OrderFolderNameFormat
-    $a = $fmt.IndexOf('{order}'); $b = $fmt.IndexOf('{name}')
-    $sep = if ($a -ge 0 -and $b -gt $a + 7) { $fmt.Substring($a + 7, $b - $a - 7) } else { '__' }
+    # フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「[A1_2]」）
+    # [ ] で囲まれているので、「[A1]」と「[A1_2]」を取り違えることはない
+    $nameAt = $fmt.IndexOf('{name}')
+    $orderPrefix = if ($nameAt -ge 0) { Get-SafeName ($fmt.Substring(0, $nameAt).Replace('{order}', $Order)) } else { $desiredName }
+    if ($orderPrefix.Length -eq 0) { $orderPrefix = $desiredName }   # 形式が {name} で始まるとき、全フォルダに一致しないように
 
     # 完納の印を外したフォルダ名
     $prefix = $Config.CompletedFolderPrefix
@@ -556,18 +553,20 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
         if ($n.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $n.Substring($prefix.Length) } else { $n }
     }
 
-    # 同じオーダー番号の既存フォルダ（「番号」または「番号__…」。完納になったフォルダも含む）
-    # オーダー番号に _ を含むので、区切りまで一致したものだけを同じオーダーとみなす
+    # 同じオーダー番号の既存フォルダ（完納になったフォルダも含む）
+    #   ・今の形式    : 「[番号]…」
+    #   ・以前の形式  : 「番号」だけ、「番号__…」
     # 完納になったオーダーがまた来たら、完納の印を外して使う
-    # 並び順: 完納でないフォルダ → オーダー番号だけのフォルダ を優先
+    # 並び順: 完納でないフォルダ → 今の形式のフォルダ を優先
     $existing = @()
     if ([IO.Directory]::Exists($Config.OrderRootFolder)) {
         $existing = @([IO.Directory]::GetDirectories($Config.OrderRootFolder) | Where-Object {
                 $n = & $strip ([IO.Path]::GetFileName($_))
+                $n.StartsWith($orderPrefix, [StringComparison]::OrdinalIgnoreCase) -or
                 $n.Equals($orderPart, [StringComparison]::OrdinalIgnoreCase) -or
-                $n.StartsWith($orderPart + $sep, [StringComparison]::OrdinalIgnoreCase)
+                $n.StartsWith($orderPart + '__', [StringComparison]::OrdinalIgnoreCase)
             } | Sort-Object @{ Expression = { $f = [IO.Path]::GetFileName($_); if ($f -eq (& $strip $f)) { 0 } else { 1 } } },
-                            @{ Expression = { if ((& $strip ([IO.Path]::GetFileName($_))) -eq $orderPart) { 0 } else { 1 } } })
+                            @{ Expression = { if ((& $strip ([IO.Path]::GetFileName($_))).StartsWith($orderPrefix, [StringComparison]::OrdinalIgnoreCase)) { 0 } else { 1 } } })
     }
 
     if ($existing.Count -gt 1) {

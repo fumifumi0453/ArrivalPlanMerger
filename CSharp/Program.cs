@@ -194,9 +194,11 @@ internal static class Program
                 return 3;
             }
 
+            // 受信ファイルはファイル名の順に読み込む
+            // エクスプローラーの「名前」順と同じく、数字は数値として比べる（入荷2.xlsx → 入荷10.xlsx の順）
             var excelFiles = Directory.GetFiles(settings.InputFolder, "*.xlsx")
                 .Where(f => !Path.GetFileName(f).StartsWith("~$")) // Excelが開いているときのロックファイルを除外
-                .OrderBy(f => f)
+                .OrderBy(f => NaturalSortKey(Path.GetFileName(f)), StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             if (excelFiles.Count == 0)
@@ -204,6 +206,7 @@ internal static class Program
                 Log("処理対象のExcelがありません。");
                 return 0;
             }
+            Log($"読み込む順番: {string.Join(" → ", excelFiles.Select(Path.GetFileName))}");
 
             int errorCount = 0;
             // 今回分割ファイルを作ったオーダー別フォルダ
@@ -1006,6 +1009,13 @@ internal static class Program
         "utf-8-bom" or "utf8bom" => new UTF8Encoding(true),
         _ => Encoding.GetEncoding(name),
     };
+
+    /// <summary>
+    /// 名前順に並べるためのキー。数字の並びを20桁にそろえて、数値として比べられるようにする
+    /// （例: "入荷2" → "入荷00000000000000000002"、"入荷10" → "入荷00000000000000000010"）
+    /// </summary>
+    private static string NaturalSortKey(string name) =>
+        Regex.Replace(name, @"\d+", m => m.Value.PadLeft(20, '0'));
 
     private static string SanitizeFileName(string name)
     {

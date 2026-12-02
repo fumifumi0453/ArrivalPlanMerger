@@ -912,14 +912,19 @@ catch {
 # ---------------------------------------------------------------------
 # 受信ファイルの一覧（フォルダ名・ファイル名に [ ] があってもよいよう -LiteralPath を使う）
 # ---------------------------------------------------------------------
+# 受信ファイルはファイル名の順に読み込む
+# エクスプローラーの「名前」順と同じく、数字は数値として比べる（入荷2.xlsx → 入荷10.xlsx の順）
+# 数字の並びを20桁にそろえたキーで並べる（例: 入荷2 → 入荷00000000000000000002）
+$naturalKey = { [regex]::Replace($_.Name, '\d+', { param($m) $m.Value.PadLeft(20, '0') }).ToUpperInvariant() }
 $files = @(Get-ChildItem -LiteralPath $Config.InputFolder -Filter '*.xlsx' -File |
            Where-Object { -not $_.Name.StartsWith('~$') } |   # Excel のロックファイルを除外
-           Sort-Object Name)
+           Sort-Object $naturalKey -CaseSensitive)
 
 if ($files.Count -eq 0) {
     Write-Log '処理対象の Excel がありません。'
     exit 0
 }
+Write-Log ('読み込む順番: ' + (($files | ForEach-Object { $_.Name }) -join ' → '))
 
 $errors = 0
 $completeErrors = 0

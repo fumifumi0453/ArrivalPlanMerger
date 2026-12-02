@@ -10,7 +10,7 @@ public sealed class Settings
 {
     /// <summary>処理対象のExcelを置くフォルダ</summary>
     public string InputFolder { get; set; } = "";
-    /// <summary>処理が終わったExcelの移動先（空なら移動しない）</summary>
+    /// <summary>処理が終わったExcelの移動先（必須。移動しないと次の実行で同じファイルを取り込み直してしまう）</summary>
     public string ProcessedFolder { get; set; } = "";
     /// <summary>読み込むシート名（空なら先頭シート）</summary>
     public string SheetName { get; set; } = "";
@@ -130,6 +130,9 @@ internal static class Program
 {
     private static StreamWriter? _log;
 
+    // 処理中の受信ファイルで、入荷予定ファイルへのマージが終わったオーダーの数
+    private static int _mergedInCurrentFile;
+
     private static int Main(string[] args)
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
@@ -171,6 +174,7 @@ internal static class Program
             var runStates = new Dictionary<string, PlanRunState>(StringComparer.OrdinalIgnoreCase);
             foreach (var file in excelFiles)
             {
+                _mergedInCurrentFile = 0;
                 try
                 {
                     ProcessExcel(file, settings, encoding, processedFolders, runStates);
@@ -180,6 +184,11 @@ internal static class Program
                 {
                     errorCount++;
                     Log($"[エラー] {Path.GetFileName(file)}: {ex.Message}");
+                    // 途中までマージしたファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
+                    // そのとき、今回追加した行は「上書き」と判定されて「新規」が消える
+                    if (_mergedInCurrentFile > 0)
+                        Log($"[警告] {Path.GetFileName(file)} は {_mergedInCurrentFile} 件のオーダーをマージ済みです。"
+                            + "次の実行で取り込み直すと、それらのオーダーで今回追加した行の「新規」が消えることがあります。");
                 }
             }
 
@@ -275,6 +284,7 @@ internal static class Program
                 if (!runStates.TryGetValue(planPath, out var run))
                     runStates[planPath] = run = new PlanRunState();
                 var (added, updated) = MergeIntoPlan(planPath, part, s, enc, run);
+                _mergedInCurrentFile++;
                 Log($"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
 
                 // ⑦ マージに使った新しいファイルをオールドフォルダに移動する
@@ -776,7 +786,6 @@ internal static class Program
     // ---------------------------------------------------------------
     private static void MoveToProcessed(string file, Settings s)
     {
-        if (string.IsNullOrWhiteSpace(s.ProcessedFolder)) return;
         Directory.CreateDirectory(s.ProcessedFolder);
         string dest = Path.Combine(s.ProcessedFolder,
             $"{Path.GetFileNameWithoutExtension(file)}_{DateTime.Now:yyyyMMdd_HHmmss}{Path.GetExtension(file)}");
@@ -793,11 +802,7 @@ internal static class Program
     private static Settings LoadSettings(string path)
     {
         var s = LoadSettingsRaw(path);
-        if (s.OutputColumns.Count == 0) throw new InvalidOperationException("OutputColumns が空です。");
-        // キー列が新しいファイルに無いと、全行が同じキーになって1行にまとまってしまうので止める
-        var notInOutput = s.KeyColumns.Where(k => !s.OutputColumns.Contains(k)).ToList();
-        if (notInOutput.Count > 0)
-            throw new InvalidOperationException($"KeyColumns の列が OutputColumns にありません: {string.Join(", ", notInOutput)}");
+        ValidateSettings(s);
 
         // 相対パスは exe を実行したときのカレントフォルダを基準に絶対パスへ変換する
         string baseDir = Environment.CurrentDirectory;
@@ -809,7 +814,70 @@ internal static class Program
         // それ以外の相対パス（.\old や ..\old など）はカレントフォルダ基準
         if (!string.IsNullOrWhiteSpace(s.OldFolder) && s.OldFolder.IndexOfAny(new[] { '\\', '/' }) >= 0)
             s.OldFolder = ToFullPath(s.OldFolder, baseDir);
+
+        // 受信フォルダと処理済フォルダが同じだと、毎回同じファイルを取り込み直してしまう
+        if (string.Equals(s.InputFolder.TrimEnd('\\', '/'), s.ProcessedFolder.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("settings.json の誤り: ProcessedFolder が InputFolder と同じです。別のフォルダを指定してください。");
         return s;
+    }
+
+    /// <summary>
+    /// 設定の誤りを起動時にまとめて確認する。
+    /// 誤ったまま動かすと、フォルダの取り違えや「新規」の消失など、後から気づきにくい問題になるため止める
+    /// </summary>
+    private static void ValidateSettings(Settings s)
+    {
+        var errors = new List<string>();
+        void Require(bool ok, string message) { if (!ok) errors.Add(message); }
+
+        Require(!string.IsNullOrWhiteSpace(s.InputFolder), "InputFolder が空です。");
+        Require(!string.IsNullOrWhiteSpace(s.ProcessedFolder),
+            "ProcessedFolder が空です。受信ファイルを処理済フォルダへ移動しないと、次の実行で同じファイルを取り込み直して「新規」が消えるため、必ず指定してください。");
+        Require(!string.IsNullOrWhiteSpace(s.OrderRootFolder), "OrderRootFolder が空です。");
+        Require(s.HeaderRow >= 1, "HeaderRow は 1 以上にしてください。");
+
+        Require(s.OutputColumns.Count > 0, "OutputColumns が空です。");
+        Require(!string.IsNullOrWhiteSpace(s.OrderNoColumn), "OrderNoColumn が空です。");
+        // キー列が新しいファイルに無いと、全行が同じキーになって1行にまとまってしまう
+        var notInOutput = s.KeyColumns.Where(k => !s.OutputColumns.Contains(k)).ToList();
+        Require(notInOutput.Count == 0, $"KeyColumns の列が OutputColumns にありません: {string.Join(", ", notInOutput)}");
+
+        // フォルダ名の形式。{order} が無い、または {name} より後ろにあると、オーダーフォルダの照合ができない
+        string fmt = s.OrderFolderNameFormat ?? "";
+        int orderAt = fmt.IndexOf("{order}", StringComparison.Ordinal);
+        int nameAt = fmt.IndexOf("{name}", StringComparison.Ordinal);
+        Require(orderAt >= 0, "OrderFolderNameFormat に {order} がありません。");
+        Require(orderAt < 0 || nameAt < 0 || orderAt < nameAt, "OrderFolderNameFormat の {order} は {name} より前に置いてください。");
+        Require(!s.CompleteMissingOrders || !string.IsNullOrWhiteSpace(s.CompletedFolderPrefix),
+            "CompleteMissingOrders が true のときは CompletedFolderPrefix を空にできません。");
+        Require(string.IsNullOrEmpty(s.CompletedFolderPrefix) || !fmt.StartsWith(s.CompletedFolderPrefix, StringComparison.OrdinalIgnoreCase),
+            "OrderFolderNameFormat が CompletedFolderPrefix で始まっています。すべてのフォルダが完納扱いになります。");
+
+        // 状態の列・最終更新日の列
+        Require(!string.IsNullOrWhiteSpace(s.StatusColumn), "StatusColumn が空です。");
+        Require(!string.IsNullOrWhiteSpace(s.LastUpdatedColumn), "LastUpdatedColumn が空です。");
+        Require(s.StatusColumn != s.LastUpdatedColumn, "StatusColumn と LastUpdatedColumn が同じです。");
+        Require(!s.OutputColumns.Contains(s.StatusColumn), "StatusColumn が OutputColumns に含まれています。");
+        Require(!s.OutputColumns.Contains(s.LastUpdatedColumn), "LastUpdatedColumn が OutputColumns に含まれています。");
+        Require(!string.IsNullOrWhiteSpace(s.NewText), "NewText が空です。");
+        Require(!string.IsNullOrWhiteSpace(s.CompletedText), "CompletedText が空です。");
+        Require(s.NewText != s.CompletedText, "NewText と CompletedText が同じです。");
+        try { _ = DateTime.Now.ToString(s.LastUpdatedFormat); }
+        catch (FormatException) { errors.Add($"LastUpdatedFormat「{s.LastUpdatedFormat}」が日時の書式として正しくありません。"); }
+
+        // 色
+        foreach (var (key, value) in new[] { ("AddedRowColor", s.AddedRowColor), ("UntouchedRowColor", s.UntouchedRowColor) })
+            Require(string.IsNullOrWhiteSpace(value) || Regex.IsMatch(value.Trim(), "^#[0-9A-Fa-f]{6}$"),
+                $"{key}「{value}」は \"#RRGGBB\" の形式で書いてください。");
+
+        Require(s.BackupGenerations <= 0 || !string.IsNullOrWhiteSpace(s.BackupFolder),
+            "BackupGenerations が 1 以上のときは BackupFolder を空にできません。");
+        Require(!string.IsNullOrWhiteSpace(s.SplitFileNameFormat), "SplitFileNameFormat が空です。");
+        Require(!string.IsNullOrWhiteSpace(s.PlanFileName), "PlanFileName が空です。");
+
+        if (errors.Count > 0)
+            throw new InvalidOperationException("settings.json の誤り:" + Environment.NewLine
+                + string.Join(Environment.NewLine, errors.Select(e => "  ・" + e)));
     }
 
     private static string ToFullPath(string path, string baseDir) =>

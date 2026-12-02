@@ -1,6 +1,7 @@
 {
   // パスは絶対パスでも、exe を実行したときのカレントフォルダからの相対パスでも書ける
   "InputFolder": "受信",
+  // 処理が終わった受信ファイルの移動先（必須。InputFolder とは別のフォルダにする）
   "ProcessedFolder": "受信\\処理済",
   "SheetName": "",
   "HeaderRow": 1,

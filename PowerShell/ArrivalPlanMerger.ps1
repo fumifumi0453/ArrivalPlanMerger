@@ -20,7 +20,8 @@
 $Config = @{
     # 処理対象の Excel を置くフォルダ
     InputFolder      = 'C:\Work\入荷\受信'
-    # 処理が終わった Excel の移動先（'' なら移動しない）
+    # 処理が終わった Excel の移動先（必須。InputFolder とは別のフォルダにする）
+    # 移動しないと、次の実行で同じファイルを取り込み直して「新規」が消えてしまう
     ProcessedFolder  = 'C:\Work\入荷\受信\処理済'
     # 読み込むシート名（'' なら先頭シート）
     SheetName        = ''
@@ -97,14 +98,14 @@ $ErrorActionPreference = 'Stop'
 $CsvEncoding = 'Default'
 
 $LogFolder = Join-Path $PSScriptRoot 'logs'
-New-Item -ItemType Directory -Path $LogFolder -Force | Out-Null
+[void][IO.Directory]::CreateDirectory($LogFolder)
 
 # 保存日数より古いログを削除する
 $deletedLogs = @()
 if ($Config.LogRetentionDays -gt 0) {
     $limit = (Get-Date).Date.AddDays(-$Config.LogRetentionDays)
-    foreach ($oldLog in @(Get-ChildItem -Path $LogFolder -Filter '*.log' -File | Where-Object { $_.LastWriteTime -lt $limit })) {
-        try { Remove-Item $oldLog.FullName -Force; $deletedLogs += $oldLog.Name } catch { }   # 消せないログは次回に回す
+    foreach ($oldLog in @(Get-ChildItem -LiteralPath $LogFolder -Filter '*.log' -File | Where-Object { $_.LastWriteTime -lt $limit })) {
+        try { Remove-Item -LiteralPath $oldLog.FullName -Force; $deletedLogs += $oldLog.Name } catch { }   # 消せないログは次回に回す
     }
 }
 
@@ -113,7 +114,7 @@ $logBase = Get-Date -Format 'yyyyMMdd'
 $LogFile = Join-Path $LogFolder "$logBase.log"
 if ($Config.LogMaxSizeKB -gt 0) {
     $n = 1
-    while ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -ge ($Config.LogMaxSizeKB * 1KB)) {
+    while ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -ge ($Config.LogMaxSizeKB * 1KB)) {
         $LogFile = Join-Path $LogFolder ("{0}_{1}.log" -f $logBase, $n)
         $n++
     }
@@ -122,7 +123,7 @@ if ($Config.LogMaxSizeKB -gt 0) {
 function Write-Log([string]$Message) {
     $line = '{0} {1}' -f (Get-Date -Format 'yyyy/MM/dd HH:mm:ss'), $Message
     Write-Host $line
-    Add-Content -Path $LogFile -Value $line -Encoding UTF8
+    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
 }
 
 if ($deletedLogs.Count -gt 0) { Write-Log ('古いログを削除: ' + ($deletedLogs -join ', ')) }
@@ -603,6 +604,7 @@ function Invoke-OneExcel([string]$ExcelPath) {
                 }
             }
             $result = Merge-Plan $planPath $part $script:RunStates[$planPath]
+            $script:MergedInFile++
             Write-Log ("  オーダー {0}: 追加 {1} 行 / 上書き {2} 行" -f $order, $result[0], $result[1])
 
             # ⑦ マージに使った新しいファイルをオールドフォルダに移動する
@@ -739,20 +741,72 @@ function Complete-MissingOrders {
 # =====================================================================
 # メイン
 # =====================================================================
-$files = @(Get-ChildItem -Path $Config.InputFolder -Filter '*.xlsx' -File |
+# ---------------------------------------------------------------------
+# 設定の誤りを起動時にまとめて確認する
+# 誤ったまま動かすと、フォルダの取り違えや「新規」の消失など、後から気づきにくい問題になるため止める
+# ---------------------------------------------------------------------
+$configErrors = New-Object System.Collections.Generic.List[string]
+function Assert-Config([bool]$Ok, [string]$Message) { if (-not $Ok) { $configErrors.Add($Message) } }
+
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.InputFolder)) 'InputFolder が空です。'
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.ProcessedFolder)) 'ProcessedFolder が空です。受信ファイルを処理済フォルダへ移動しないと、次の実行で同じファイルを取り込み直して「新規」が消えるため、必ず指定してください。'
+if ($Config.InputFolder -and $Config.ProcessedFolder) {
+    Assert-Config ($Config.InputFolder.TrimEnd('', '/') -ne $Config.ProcessedFolder.TrimEnd('', '/')) 'ProcessedFolder が InputFolder と同じです。別のフォルダを指定してください。'
+}
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.OrderRootFolder)) 'OrderRootFolder が空です。'
+Assert-Config ($Config.HeaderRow -ge 1) 'HeaderRow は 1 以上にしてください。'
+
+Assert-Config (@($Config.OutputColumns).Count -gt 0) 'OutputColumns が空です。'
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.OrderNoColumn)) 'OrderNoColumn が空です。'
+# キー列が新しいファイルに無いと、全行が同じキーになって1行にまとまってしまう
+$notInOutput = @($Config.KeyColumns | Where-Object { $Config.OutputColumns -notcontains $_ })
+Assert-Config ($notInOutput.Count -eq 0) ('KeyColumns の列が OutputColumns にありません: ' + ($notInOutput -join ', '))
+
+# フォルダ名の形式。{order} が無い、または {name} より後ろにあると、オーダーフォルダの照合ができない
+$fmtCheck = [string]$Config.OrderFolderNameFormat
+$orderAt = $fmtCheck.IndexOf('{order}'); $nameAt = $fmtCheck.IndexOf('{name}')
+Assert-Config ($orderAt -ge 0) 'OrderFolderNameFormat に {order} がありません。'
+Assert-Config ($orderAt -lt 0 -or $nameAt -lt 0 -or $orderAt -lt $nameAt) 'OrderFolderNameFormat の {order} は {name} より前に置いてください。'
+Assert-Config (-not $Config.CompleteMissingOrders -or -not [string]::IsNullOrWhiteSpace($Config.CompletedFolderPrefix)) 'CompleteMissingOrders が $true のときは CompletedFolderPrefix を空にできません。'
+Assert-Config ([string]::IsNullOrEmpty($Config.CompletedFolderPrefix) -or -not $fmtCheck.StartsWith($Config.CompletedFolderPrefix, [StringComparison]::OrdinalIgnoreCase)) 'OrderFolderNameFormat が CompletedFolderPrefix で始まっています。すべてのフォルダが完納扱いになります。'
+
+# 状態の列・最終更新日の列
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.StatusColumn)) 'StatusColumn が空です。'
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.LastUpdatedColumn)) 'LastUpdatedColumn が空です。'
+Assert-Config ($Config.StatusColumn -ne $Config.LastUpdatedColumn) 'StatusColumn と LastUpdatedColumn が同じです。'
+Assert-Config ($Config.OutputColumns -notcontains $Config.StatusColumn) 'StatusColumn が OutputColumns に含まれています。'
+Assert-Config ($Config.OutputColumns -notcontains $Config.LastUpdatedColumn) 'LastUpdatedColumn が OutputColumns に含まれています。'
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.NewText)) 'NewText が空です。'
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.CompletedText)) 'CompletedText が空です。'
+Assert-Config ($Config.NewText -ne $Config.CompletedText) 'NewText と CompletedText が同じです。'
+try { [void](Get-Date -Format $Config.LastUpdatedFormat) }
+catch { $configErrors.Add("LastUpdatedFormat「$($Config.LastUpdatedFormat)」が日時の書式として正しくありません。") }
+
+# 色
+foreach ($ck in @('AddedRowColor', 'UntouchedRowColor')) {
+    $cv = [string]$Config[$ck]
+    Assert-Config ([string]::IsNullOrWhiteSpace($cv) -or $cv.Trim() -match '^#[0-9A-Fa-f]{6}$') "$ck「$cv」は '#RRGGBB' の形式で書いてください。"
+}
+
+Assert-Config ($Config.BackupGenerations -le 0 -or -not [string]::IsNullOrWhiteSpace($Config.BackupFolder)) 'BackupGenerations が 1 以上のときは BackupFolder を空にできません。'
+Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.PlanFileName)) 'PlanFileName が空です。'
+
+if ($configErrors.Count -gt 0) {
+    Write-Log '[致命的エラー] 設定（$Config）の誤り:'
+    foreach ($e in $configErrors) { Write-Log "  ・$e" }
+    exit 2
+}
+
+# ---------------------------------------------------------------------
+# 受信ファイルの一覧（フォルダ名・ファイル名に [ ] があってもよいよう -LiteralPath を使う）
+# ---------------------------------------------------------------------
+$files = @(Get-ChildItem -LiteralPath $Config.InputFolder -Filter '*.xlsx' -File |
            Where-Object { -not $_.Name.StartsWith('~$') } |   # Excel のロックファイルを除外
            Sort-Object Name)
 
 if ($files.Count -eq 0) {
     Write-Log '処理対象の Excel がありません。'
     exit 0
-}
-
-# キー列が新しいファイルに無いと、全行が同じキーになってしまうので止める
-$notInOutput = @($Config.KeyColumns | Where-Object { $Config.OutputColumns -notcontains $_ })
-if ($notInOutput.Count -gt 0) {
-    Write-Log ('[致命的エラー] KeyColumns の列が OutputColumns にありません: ' + ($notInOutput -join ', '))
-    exit 2
 }
 
 $errors = 0
@@ -764,18 +818,23 @@ $script:RunStates = @{}
 Start-Excel
 try {
 foreach ($f in $files) {
+    $script:MergedInFile = 0   # この受信ファイルで、入荷予定ファイルへのマージが終わったオーダーの数
     try {
         Invoke-OneExcel $f.FullName
 
-        if ($Config.ProcessedFolder) {
-            New-Item -ItemType Directory -Path $Config.ProcessedFolder -Force | Out-Null
-            $dest = Join-Path $Config.ProcessedFolder ('{0}_{1}{2}' -f $f.BaseName, (Get-Date -Format 'yyyyMMdd_HHmmss'), $f.Extension)
-            Move-Item -Path $f.FullName -Destination $dest
-        }
+        # 処理済フォルダへ移動する（ファイル名に [ ] があってもよいよう -LiteralPath / .NET を使う）
+        [void][IO.Directory]::CreateDirectory($Config.ProcessedFolder)
+        $dest = Join-Path $Config.ProcessedFolder ('{0}_{1}{2}' -f $f.BaseName, (Get-Date -Format 'yyyyMMdd_HHmmss'), $f.Extension)
+        Move-Item -LiteralPath $f.FullName -Destination (Get-UniquePath $dest)
     }
     catch {
         $errors++
         Write-Log "[エラー] $($f.Name): $($_.Exception.Message)"
+        # 途中までマージしたファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
+        # そのとき、今回追加した行は「上書き」と判定されて「新規」が消える
+        if ($script:MergedInFile -gt 0) {
+            Write-Log "[警告] $($f.Name) は $($script:MergedInFile) 件のオーダーをマージ済みです。次の実行で取り込み直すと、それらのオーダーで今回追加した行の「新規」が消えることがあります。"
+        }
     }
 }
 

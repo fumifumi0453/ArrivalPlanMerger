@@ -47,8 +47,9 @@ $Config = @{
     # オーダー別フォルダが無いとき作るか（$false ならスキップして警告）
     CreateOrderFolderIfMissing = $true
     # オーダー別フォルダ名。{order} = オーダー番号, {name} = オーダー名
+    # オーダー番号に _ を使うので、区切りは __（アンダーバー2つ）
     # オーダー番号だけのフォルダなど、同じ番号の既存フォルダは自動でこの名前に付け直す
-    OrderFolderNameFormat = '{order}_{name}'
+    OrderFolderNameFormat = '{order}__{name}'
     # 今回分割ファイルが作られなかったオーダーは、入荷予定ファイルの全行を完納にする
     CompleteMissingOrders = $true
     # マージに使った分割CSVの移動先（相対パスなら各オーダーフォルダの中）
@@ -498,7 +499,7 @@ function Invoke-OneExcel([string]$ExcelPath) {
             if ($null -eq $name) { $name = '' }
         }
 
-        # ⑤ オーダー別フォルダ（オーダー番号_オーダー名）に移動する
+        # ⑤ オーダー別フォルダ（オーダー番号__オーダー名）に移動する
         $folder = Get-OrderFolder $order $name
         if (-not $folder) { continue }
         [void]$script:ProcessedFolders.Add([IO.Path]::GetFullPath($folder).TrimEnd('\', '/'))
@@ -528,7 +529,7 @@ function Invoke-OneExcel([string]$ExcelPath) {
 
 # ---------------------------------------------------------------------
 # オーダー別フォルダを探す。無ければ作る。
-#  ・「オーダー番号_オーダー名」のフォルダがあればそれを使う
+#  ・「オーダー番号__オーダー名」のフォルダがあればそれを使う
 #  ・オーダー番号だけのフォルダ（以前の形式）や、オーダー名が違うフォルダがあれば、名前を付け直して使う
 # ---------------------------------------------------------------------
 function Get-OrderFolder([string]$Order, [string]$Name) {
@@ -541,13 +542,19 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
     $desired = Join-Path $Config.OrderRootFolder $desiredName
     if ([IO.Directory]::Exists($desired)) { return $desired }
 
-    # 同じオーダー番号の既存フォルダ（「番号」または「番号_…」。番号だけのフォルダを優先）
+    # 番号と名前の区切り（形式の {order} と {name} の間の文字。既定は __）
+    $fmt = $Config.OrderFolderNameFormat
+    $a = $fmt.IndexOf('{order}'); $b = $fmt.IndexOf('{name}')
+    $sep = if ($a -ge 0 -and $b -gt $a + 7) { $fmt.Substring($a + 7, $b - $a - 7) } else { '__' }
+
+    # 同じオーダー番号の既存フォルダ（「番号」または「番号__…」。番号だけのフォルダを優先）
+    # オーダー番号に _ を含むので、区切りまで一致したものだけを同じオーダーとみなす
     $existing = @()
     if ([IO.Directory]::Exists($Config.OrderRootFolder)) {
         $existing = @([IO.Directory]::GetDirectories($Config.OrderRootFolder) | Where-Object {
                 $n = [IO.Path]::GetFileName($_)
                 $n.Equals($orderPart, [StringComparison]::OrdinalIgnoreCase) -or
-                $n.StartsWith($orderPart + '_', [StringComparison]::OrdinalIgnoreCase)
+                $n.StartsWith($orderPart + $sep, [StringComparison]::OrdinalIgnoreCase)
             } | Sort-Object { if ([IO.Path]::GetFileName($_) -eq $orderPart) { 0 } else { 1 } })
     }
 

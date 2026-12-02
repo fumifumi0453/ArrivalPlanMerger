@@ -20,8 +20,9 @@
   "OrderRootFolder": "オーダー",
   "CreateOrderFolderIfMissing": true,
   // オーダー別フォルダ名。{order} = オーダー番号, {name} = オーダー名
+  // オーダー番号に _ を使うので、区切りは __（アンダーバー2つ）
   // オーダー番号だけのフォルダなど、同じ番号の既存フォルダは自動でこの名前に付け直す
-  "OrderFolderNameFormat": "{order}_{name}",
+  "OrderFolderNameFormat": "{order}__{name}",
   // 今回分割ファイルが作られなかったオーダーは、入荷予定ファイルの全行を完納にする
   "CompleteMissingOrders": true,
   "SplitFileNameFormat": "{order}_{timestamp}.csv",

@@ -30,8 +30,8 @@ public sealed class Settings
     public string OrderRootFolder { get; set; } = "";
     /// <summary>オーダー別フォルダが無いとき作るか（falseならスキップして警告）</summary>
     public bool CreateOrderFolderIfMissing { get; set; } = true;
-    /// <summary>オーダー別フォルダ名の形式。{order} と {name} が使える</summary>
-    public string OrderFolderNameFormat { get; set; } = "{order}_{name}";
+    /// <summary>オーダー別フォルダ名の形式。{order} と {name} が使える（オーダー番号に _ を使うので区切りは __）</summary>
+    public string OrderFolderNameFormat { get; set; } = "{order}__{name}";
     /// <summary>今回の実行で分割ファイルが作られなかったオーダーの入荷予定ファイルを、すべて完納にするか</summary>
     public bool CompleteMissingOrders { get; set; } = true;
     /// <summary>分割CSVのファイル名。{order} と {timestamp} が使える</summary>
@@ -229,7 +229,7 @@ internal static class Program
             string name = nameIdx < 0 ? ""
                 : g.Select(r => r[nameIdx].Trim()).FirstOrDefault(v => v.Length > 0) ?? "";
 
-            // ⑤ オーダー別フォルダ（オーダー番号_オーダー名）に移動する
+            // ⑤ オーダー別フォルダ（オーダー番号__オーダー名）に移動する
             string? folder = GetOrderFolder(s, order, name);
             if (folder == null) continue;
             processedFolders.Add(Path.GetFullPath(folder).TrimEnd('\\', '/'));
@@ -261,7 +261,7 @@ internal static class Program
 
     /// <summary>
     /// オーダー別フォルダを探す。無ければ作る。
-    /// ・「オーダー番号_オーダー名」のフォルダがあればそれを使う
+    /// ・「オーダー番号__オーダー名」のフォルダがあればそれを使う
     /// ・オーダー番号だけのフォルダ（以前の形式）や、オーダー名が違うフォルダがあれば、名前を付け直して使う
     /// </summary>
     private static string? GetOrderFolder(Settings s, string order, string name)
@@ -273,14 +273,18 @@ internal static class Program
         string desired = Path.Combine(s.OrderRootFolder, desiredName);
         if (Directory.Exists(desired)) return desired;
 
-        // 同じオーダー番号の既存フォルダ（「番号」または「番号_…」）
+        // 番号と名前の区切り（形式の {order} と {name} の間の文字。既定は __）
+        string sep = FolderSeparator(s.OrderFolderNameFormat);
+
+        // 同じオーダー番号の既存フォルダ（「番号」または「番号__…」）
+        // オーダー番号に _ を含むので、区切りまで一致したものだけを同じオーダーとみなす
         var existing = Directory.Exists(s.OrderRootFolder)
             ? Directory.GetDirectories(s.OrderRootFolder)
                 .Where(d =>
                 {
                     string n = Path.GetFileName(d);
                     return n.Equals(orderPart, StringComparison.OrdinalIgnoreCase)
-                        || n.StartsWith(orderPart + "_", StringComparison.OrdinalIgnoreCase);
+                        || n.StartsWith(orderPart + sep, StringComparison.OrdinalIgnoreCase);
                 })
                 // オーダー番号だけのフォルダを優先する
                 .OrderBy(d => Path.GetFileName(d).Equals(orderPart, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
@@ -316,6 +320,14 @@ internal static class Program
         Directory.CreateDirectory(desired);
         Log($"フォルダ作成: {desired}");
         return desired;
+    }
+
+    private static string FolderSeparator(string format)
+    {
+        int a = format.IndexOf("{order}", StringComparison.Ordinal);
+        int b = format.IndexOf("{name}", StringComparison.Ordinal);
+        if (a >= 0 && b > a + 7) return format.Substring(a + 7, b - a - 7);
+        return "__";
     }
 
     // ---------------------------------------------------------------

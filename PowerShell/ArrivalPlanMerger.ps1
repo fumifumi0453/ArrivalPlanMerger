@@ -48,8 +48,9 @@ $Config = @{
     # オーダー別フォルダが無いとき作るか（$false ならスキップして警告）
     CreateOrderFolderIfMissing = $true
     # オーダー別フォルダ名。{order} = オーダー番号, {name} = オーダー名
-    # 同じオーダー番号の既存フォルダ（オーダー名が違う、以前の形式「番号」「番号__名前」など）は自動でこの名前に付け直す
-    OrderFolderNameFormat = '[{order}]{name}'
+    # 区切りは全角の「：」（半角の : はフォルダ名に使えない）
+    # 同じオーダー番号の既存フォルダ（オーダー名が違う、以前の形式「番号」「番号__名前」「[番号]名前」など）は自動でこの名前に付け直す
+    OrderFolderNameFormat = '{order}：{name}'
     # 今回分割ファイルが作られなかったオーダーは、フォルダ名の前に CompletedFolderPrefix を付ける（中のファイルは操作しない）
     # 完納になったオーダーがまた来たら、印を外して使う
     CompleteMissingOrders = $true
@@ -376,7 +377,7 @@ function Backup-Plan([string]$PlanPath) {
     }
 }
 
-# フォルダ名の形式（例: '[{order}]{name}'）から、フォルダ名に一致する正規表現を作る
+# フォルダ名の形式（例: '{order}：{name}'）から、フォルダ名に一致する正規表現を作る
 function Get-FolderNamePattern([string]$Format) {
     $p = [regex]::Escape($Format).Replace('\{order}', '(.+)').Replace('\{name}', '(.*)')
     return New-Object regex ('^' + $p + '$'), ([Text.RegularExpressions.RegexOptions]::IgnoreCase)
@@ -583,7 +584,7 @@ function Invoke-OneExcel([string]$ExcelPath) {
             if ($null -eq $name) { $name = '' }
         }
 
-        # ⑤ オーダー別フォルダ（[オーダー番号]オーダー名）に移動する
+        # ⑤ オーダー別フォルダ（オーダー番号：オーダー名）に移動する
         $folder = Get-OrderFolder $order $name
         if (-not $folder) { continue }
         [void]$script:ProcessedFolders.Add([IO.Path]::GetFullPath($folder).TrimEnd('\', '/'))
@@ -627,8 +628,8 @@ function Invoke-OneExcel([string]$ExcelPath) {
 
 # ---------------------------------------------------------------------
 # オーダー別フォルダを探す。無ければ作る。
-#  ・「[オーダー番号]オーダー名」のフォルダがあればそれを使う
-#  ・オーダー名が違うフォルダや、以前の形式（「番号」だけ、「番号__名前」）のフォルダがあれば、名前を付け直して使う
+#  ・「オーダー番号：オーダー名」のフォルダがあればそれを使う
+#  ・オーダー名が違うフォルダや、以前の形式（「番号」だけ、「番号__名前」、「[番号]名前」）のフォルダがあれば、名前を付け直して使う
 # ---------------------------------------------------------------------
 function Get-OrderFolder([string]$Order, [string]$Name) {
     $orderPart = Get-SafeName $Order
@@ -637,8 +638,8 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
     $desired = Join-Path $Config.OrderRootFolder $desiredName
     if ([IO.Directory]::Exists($desired)) { return $desired }
 
-    # フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「[A1_2]」）
-    # [ ] で囲まれているので、「[A1]」と「[A1_2]」を取り違えることはない
+    # フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「A1_2：」）
+    # 区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない
     $nameAt = $fmt.IndexOf('{name}')
     $orderPrefix = if ($nameAt -ge 0) { Get-SafeName ($fmt.Substring(0, $nameAt).Replace('{order}', $Order)) } else { $desiredName }
     if ($orderPrefix.Length -eq 0) { $orderPrefix = $desiredName }   # 形式が {name} で始まるとき、全フォルダに一致しないように
@@ -651,8 +652,8 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
     }
 
     # 同じオーダー番号の既存フォルダ（完納になったフォルダも含む）
-    #   ・今の形式    : 「[番号]…」
-    #   ・以前の形式  : 「番号」だけ、「番号__…」
+    #   ・今の形式    : 「番号：…」
+    #   ・以前の形式  : 「番号」だけ、「番号__…」、「[番号]…」
     # 完納になったオーダーがまた来たら、完納の印を外して使う
     # 並び順: 完納でないフォルダ → 今の形式のフォルダ を優先
     $existing = @()
@@ -661,7 +662,8 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
                 $n = & $strip ([IO.Path]::GetFileName($_))
                 $n.StartsWith($orderPrefix, [StringComparison]::OrdinalIgnoreCase) -or
                 $n.Equals($orderPart, [StringComparison]::OrdinalIgnoreCase) -or
-                $n.StartsWith($orderPart + '__', [StringComparison]::OrdinalIgnoreCase)
+                $n.StartsWith($orderPart + '__', [StringComparison]::OrdinalIgnoreCase) -or
+                $n.StartsWith('[' + $orderPart + ']', [StringComparison]::OrdinalIgnoreCase)
             } | Sort-Object @{ Expression = { $f = [IO.Path]::GetFileName($_); if ($f -eq (& $strip $f)) { 0 } else { 1 } } },
                             @{ Expression = { if ((& $strip ([IO.Path]::GetFileName($_))).StartsWith($orderPrefix, [StringComparison]::OrdinalIgnoreCase)) { 0 } else { 1 } } })
     }
@@ -702,7 +704,7 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
 function Complete-MissingOrders {
     if (-not [IO.Directory]::Exists($Config.OrderRootFolder)) { return 0 }
 
-    # オーダーフォルダの形式（既定なら「[番号]名前」）に合うフォルダだけを対象にする
+    # オーダーフォルダの形式（既定なら「番号：名前」）に合うフォルダだけを対象にする
     # 作業用など、オーダー以外のフォルダには完納の印を付けない
     $pattern = Get-FolderNamePattern $Config.OrderFolderNameFormat
 

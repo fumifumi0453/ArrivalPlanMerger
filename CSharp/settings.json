@@ -21,8 +21,9 @@
   "OrderRootFolder": "オーダー",
   "CreateOrderFolderIfMissing": true,
   // オーダー別フォルダ名。{order} = オーダー番号, {name} = オーダー名
-  // 同じオーダー番号の既存フォルダ（オーダー名が違う、以前の形式「番号」「番号__名前」など）は自動でこの名前に付け直す
-  "OrderFolderNameFormat": "[{order}]{name}",
+  // 区切りは全角の「：」（半角の : はフォルダ名に使えない）
+  // 同じオーダー番号の既存フォルダ（オーダー名が違う、以前の形式「番号」「番号__名前」「[番号]名前」など）は自動でこの名前に付け直す
+  "OrderFolderNameFormat": "{order}：{name}",
   // 今回分割ファイルが作られなかったオーダーは、フォルダ名の前に CompletedFolderPrefix を付ける（中のファイルは操作しない）
   // 完納になったオーダーがまた来たら、印を外して使う
   "CompleteMissingOrders": true,

@@ -32,7 +32,7 @@ public sealed class Settings
     /// <summary>オーダー別フォルダが無いとき作るか（falseならスキップして警告）</summary>
     public bool CreateOrderFolderIfMissing { get; set; } = true;
     /// <summary>オーダー別フォルダ名の形式。{order} と {name} が使える</summary>
-    public string OrderFolderNameFormat { get; set; } = "[{order}]{name}";
+    public string OrderFolderNameFormat { get; set; } = "{order}：{name}";
     /// <summary>今回の実行で分割ファイルが作られなかったオーダーのフォルダ名の前に、完納の印を付けるか</summary>
     public bool CompleteMissingOrders { get; set; } = true;
     /// <summary>完納にしたフォルダ名の前に付ける文字</summary>
@@ -262,7 +262,7 @@ internal static class Program
             string name = nameIdx < 0 ? ""
                 : g.Select(r => r[nameIdx].Trim()).FirstOrDefault(v => v.Length > 0) ?? "";
 
-            // ⑤ オーダー別フォルダ（[オーダー番号]オーダー名）に移動する
+            // ⑤ オーダー別フォルダ（オーダー番号：オーダー名）に移動する
             string? folder = GetOrderFolder(s, order, name);
             if (folder == null) continue;
             processedFolders.Add(Path.GetFullPath(folder).TrimEnd('\\', '/'));
@@ -306,8 +306,8 @@ internal static class Program
 
     /// <summary>
     /// オーダー別フォルダを探す。無ければ作る。
-    /// ・「[オーダー番号]オーダー名」のフォルダがあればそれを使う
-    /// ・オーダー名が違うフォルダや、以前の形式（「番号」だけ、「番号__名前」）のフォルダがあれば、名前を付け直して使う
+    /// ・「オーダー番号：オーダー名」のフォルダがあればそれを使う
+    /// ・オーダー名が違うフォルダや、以前の形式（「番号」だけ、「番号__名前」、「[番号]名前」）のフォルダがあれば、名前を付け直して使う
     /// </summary>
     private static string? GetOrderFolder(Settings s, string order, string name)
     {
@@ -317,8 +317,8 @@ internal static class Program
         string desired = Path.Combine(s.OrderRootFolder, desiredName);
         if (Directory.Exists(desired)) return desired;
 
-        // フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「[A1_2]」）
-        // [ ] で囲まれているので、「[A1]」と「[A1_2]」を取り違えることはない
+        // フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「A1_2：」）
+        // 区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない
         int nameAt = s.OrderFolderNameFormat.IndexOf("{name}", StringComparison.Ordinal);
         string orderPrefix = nameAt >= 0
             ? SanitizeFileName(s.OrderFolderNameFormat.Substring(0, nameAt).Replace("{order}", order))
@@ -331,8 +331,8 @@ internal static class Program
                 ? n.Substring(s.CompletedFolderPrefix.Length) : n;
 
         // 同じオーダー番号の既存フォルダ（完納になったフォルダも含む）
-        //   ・今の形式    : 「[番号]…」
-        //   ・以前の形式  : 「番号」だけ、「番号__…」
+        //   ・今の形式    : 「番号：…」
+        //   ・以前の形式  : 「番号」だけ、「番号__…」、「[番号]…」
         // 完納になったオーダーがまた来たら、完納の印を外して使う
         var existing = Directory.Exists(s.OrderRootFolder)
             ? Directory.GetDirectories(s.OrderRootFolder)
@@ -341,7 +341,8 @@ internal static class Program
                     string n = StripCompleted(Path.GetFileName(d));
                     return n.StartsWith(orderPrefix, StringComparison.OrdinalIgnoreCase)
                         || n.Equals(orderPart, StringComparison.OrdinalIgnoreCase)
-                        || n.StartsWith(orderPart + "__", StringComparison.OrdinalIgnoreCase);
+                        || n.StartsWith(orderPart + "__", StringComparison.OrdinalIgnoreCase)
+                        || n.StartsWith("[" + orderPart + "]", StringComparison.OrdinalIgnoreCase);
                 })
                 // 完納でないフォルダ、今の形式のフォルダを優先する
                 .OrderBy(d => Path.GetFileName(d) == StripCompleted(Path.GetFileName(d)) ? 0 : 1)
@@ -389,7 +390,7 @@ internal static class Program
     {
         if (!Directory.Exists(s.OrderRootFolder)) return 0;
 
-        // オーダーフォルダの形式（既定なら「[番号]名前」）に合うフォルダだけを対象にする
+        // オーダーフォルダの形式（既定なら「番号：名前」）に合うフォルダだけを対象にする
         // 作業用など、オーダー以外のフォルダには完納の印を付けない
         var pattern = FolderNamePattern(s.OrderFolderNameFormat);
 
@@ -426,7 +427,7 @@ internal static class Program
         return failed;
     }
 
-    /// <summary>フォルダ名の形式（例: "[{order}]{name}"）から、フォルダ名に一致する正規表現を作る</summary>
+    /// <summary>フォルダ名の形式（例: "{order}：{name}"）から、フォルダ名に一致する正規表現を作る</summary>
     private static Regex FolderNamePattern(string format)
     {
         string p = Regex.Escape(format)

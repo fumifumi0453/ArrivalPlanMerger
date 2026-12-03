@@ -31,6 +31,23 @@
 
 ## CSharp/ (.NET 8 コンソールアプリ)
 
+ソースの構成:
+
+| ファイル | 中身 |
+|---|---|
+| `Program.cs` | 全体の流れ（起動・ロック・受信ファイルごとの処理・完納処理） |
+| `Settings.cs` / `SettingsLoader.cs` | 設定の項目と抽出条件 / settings.json の読み込みと確認 |
+| `RunState.cs` | 実行中に覚えておく情報と、エラー時に元に戻す処理 |
+| `Table.cs` | 見出し付きの表 |
+| `Logger.cs` | ログ |
+| `InputExcel.cs` | 受信 Excel の読み込み・行の抽出・列の選択 |
+| `PlanMerger.cs` | 入荷予定ファイルへのマージ |
+| `PlanFile.cs` | 入荷予定ファイル（Excel）の読み書き |
+| `PlanBackup.cs` | バックアップと古い世代の整理 |
+| `OrderFolders.cs` | オーダー別フォルダの検索・作成・名前の付け直し・完納の印 |
+| `CsvFile.cs` | CSV の読み書き |
+| `FileUtil.cs` | ファイル名などの小さな部品 |
+
 - Excel 不要（ClosedXML で直接読み込み）
 - 設定は `settings.json`
 - `settings.json` に知らない項目名（打ち間違いなど）があると起動時にエラーにする

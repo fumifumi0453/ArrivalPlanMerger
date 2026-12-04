@@ -3,7 +3,24 @@ using static ArrivalPlanMerger.Logger;
 
 namespace ArrivalPlanMerger;
 
-/// <summary>オーダー別フォルダ（検索・作成・名前の付け直し・完納の印）</summary>
+/// <summary>
+/// オーダー別フォルダ（検索・作成・名前の付け直し・完納の印）。
+/// </summary>
+/// <remarks>
+/// <para>オーダー別フォルダは OrderRootFolder の直下にあり、名前は OrderFolderNameFormat（既定は「{order}：{name}」）で決まる。
+/// 例: オーダー番号 A1_2、オーダー名 東京工場 → 「A1_2：東京工場」</para>
+/// <para>フォルダの名前は、次のように変わっていく。</para>
+/// <code>
+///   （以前の形式）A1_2 / A1_2__東京工場 / [A1_2]東京工場
+///        ↓ そのオーダーが来たときに付け直す
+///   A1_2：東京工場
+///        ↓ 来なかった回の最後に、完納の印を付ける
+///   【完納】A1_2：東京工場
+///        ↓ また来たら、印を外す
+///   A1_2：東京工場
+/// </code>
+/// <para>フォルダ名に使えない文字（\ / : * ? " &lt; &gt; | など）は _ に置き換える。</para>
+/// </remarks>
 internal static class OrderFolders
 {
     /// <summary>
@@ -11,6 +28,12 @@ internal static class OrderFolders
     /// ・「オーダー番号：オーダー名」のフォルダがあればそれを使う
     /// ・オーダー名が違うフォルダや、以前の形式（「番号」だけ、「番号__名前」、「[番号]名前」）のフォルダがあれば、名前を付け直して使う
     /// </summary>
+    /// <param name="s">設定</param>
+    /// <param name="order">オーダー番号</param>
+    /// <param name="name">オーダー名（無ければ空文字）</param>
+    /// <param name="ctx">実行全体で共有する情報（この実行で使ったフォルダを覚えておく）</param>
+    /// <param name="changes">この受信ファイルで行った変更の記録（新しく作ったフォルダを書き足す）</param>
+    /// <returns>オーダー別フォルダのパス。フォルダが無く、作らない設定のときは null</returns>
     internal static string? Get(Settings s, string order, string name, RunContext ctx, FileChanges changes)
     {
         string desiredName = OrderFolderName(s, order, name);
@@ -30,14 +53,35 @@ internal static class OrderFolders
         return folder;
     }
 
+    /// <summary>
+    /// 形式（OrderFolderNameFormat）にオーダー番号・オーダー名を入れたフォルダ名。
+    /// フォルダ名に使えない文字は _ に置き換え、前後の空白を除く（オーダー名が空のとき「A1_2：」のように末尾が区切りになることはある）。
+    /// </summary>
     private static string OrderFolderName(Settings s, string order, string name) =>
         FileUtil.SanitizeFileName(s.OrderFolderNameFormat.Replace("{order}", order).Replace("{name}", name)).Trim();
 
+    /// <summary>
+    /// オーダー別フォルダを OrderRootFolder の中から探す。見つかれば名前を付け直し、無ければ作る。
+    /// </summary>
+    /// <remarks>
+    /// <para>探す順番</para>
+    /// <list type="number">
+    ///   <item>付けたい名前（desiredName）のフォルダがあれば、それを使う</item>
+    ///   <item>同じオーダー番号のフォルダ（オーダー名が違う、以前の形式、完納の印が付いている）があれば、desiredName に付け直して使う。
+    ///         付け直せなければ（中のファイルを開いているなど）、元の名前のまま使う</item>
+    ///   <item>どれも無ければ、CreateOrderFolderIfMissing が true なら作る。false なら null（このオーダーは飛ばす）</item>
+    /// </list>
+    /// </remarks>
+    /// <param name="s">設定</param>
+    /// <param name="order">オーダー番号</param>
+    /// <param name="desiredName">付けたいフォルダ名（<see cref="OrderFolderName"/> で作ったもの）</param>
+    /// <param name="changes">この受信ファイルで行った変更の記録（新しく作ったフォルダを書き足す）</param>
+    /// <returns>オーダー別フォルダのパス。フォルダが無く、作らない設定のときは null</returns>
     private static string? FindOrCreate(Settings s, string order, string desiredName, FileChanges changes)
     {
-        string orderPart = FileUtil.SanitizeFileName(order);
+        string orderPart = FileUtil.SanitizeFileName(order);   // 以前の形式のフォルダ名に入っているオーダー番号
         string desired = Path.Combine(s.OrderRootFolder, desiredName);
-        if (Directory.Exists(desired)) return desired;
+        if (Directory.Exists(desired)) return desired;   // Windows のフォルダ名は大文字・小文字を区別しないので、"a1：…" も見つかる
 
         // フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「A1_2：」）
         // 区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない
@@ -72,12 +116,15 @@ internal static class OrderFolders
                 .ToList()
             : new List<string>();
 
+        // 同じオーダー番号のフォルダが複数あるときは、優先順の先頭だけを使う（ほかのフォルダはそのまま残す）
         if (existing.Count > 1)
             Log($"[警告] オーダー {order} のフォルダが複数あります。{Path.GetFileName(existing[0])} を使います: "
                 + string.Join(", ", existing.Select(Path.GetFileName)));
 
         if (existing.Count > 0)
         {
+            // 見つかったフォルダを、今の形式の名前に付け直す（完納の印もここで外れる）
+            // 付け直しは、エラーで元に戻すときも戻さない（次の実行でも同じ名前に付け直すだけなので）
             string found = existing[0];
             try
             {
@@ -99,11 +146,25 @@ internal static class OrderFolders
             return null;
         }
         Directory.CreateDirectory(desired);
-        changes.CreatedFolders.Add(desired);
+        changes.CreatedFolders.Add(desired);   // エラーで元に戻すときに、空なら消せるよう記録する
         Log($"フォルダ作成: {desired}");
         return desired;
     }
 
+    /// <summary>
+    /// ⑧ 今回分割ファイルを作らなかったオーダー別フォルダの名前の前に、完納の印（CompletedFolderPrefix）を付ける。
+    /// </summary>
+    /// <remarks>
+    /// <para>フォルダの名前を変えるだけで、中のファイルは操作しない。</para>
+    /// <para>次のフォルダは対象にしない</para>
+    /// <list type="bullet">
+    ///   <item>今回分割ファイルを作ったフォルダ（processedFolders にあるもの）</item>
+    ///   <item>既に完納の印が付いているフォルダ</item>
+    ///   <item>オーダーフォルダの形式（既定なら「番号：名前」）に合わないフォルダ（作業用のフォルダや、以前の形式のフォルダなど）</item>
+    /// </list>
+    /// </remarks>
+    /// <param name="s">設定</param>
+    /// <param name="processedFolders">今回分割ファイルを作ったフォルダ（絶対パス、末尾の \ なし）</param>
     /// <returns>フォルダ名を変更できなかった件数</returns>
     internal static int CompleteMissing(Settings s, HashSet<string> processedFolders)
     {
@@ -114,14 +175,18 @@ internal static class OrderFolders
         var pattern = FolderNamePattern(s.OrderFolderNameFormat);
 
         int count = 0, failed = 0;
+        // ログが毎回同じ順番になるよう、名前順に処理する
         foreach (var folder in Directory.GetDirectories(s.OrderRootFolder).OrderBy(d => d))
         {
+            // processedFolders と同じ形（絶対パス、末尾の \ なし）にそろえて比べる
             if (processedFolders.Contains(Path.GetFullPath(folder).TrimEnd('\\', '/'))) continue;
 
             string name = Path.GetFileName(folder);
             if (name.StartsWith(s.CompletedFolderPrefix, StringComparison.OrdinalIgnoreCase)) continue; // 完納済み
             if (!pattern.IsMatch(name)) continue;                                                     // オーダーフォルダではない
 
+            // 同じ名前の完納フォルダが既にあると名前を変えられない
+            // （例: 以前完納にした「【完納】A1：東京工場」が残っているところに、「A1：東京工場」を手で作った）
             string dest = Path.Combine(s.OrderRootFolder, s.CompletedFolderPrefix + name);
             if (Directory.Exists(dest))
             {
@@ -147,8 +212,14 @@ internal static class OrderFolders
     }
 
     /// <summary>フォルダ名の形式（例: "{order}：{name}"）から、フォルダ名に一致する正規表現を作る</summary>
+    /// <remarks>
+    /// <para>形式の文字はそのまま一致させ、{order} は1文字以上、{name} は0文字以上の任意の文字にする。
+    /// 例: "{order}：{name}" → <c>^(.+)：(.*)$</c>（「A1：東京工場」や「A1：」に一致し、「A1」や「作業用」には一致しない）</para>
+    /// <para>大文字・小文字は区別しない。</para>
+    /// </remarks>
     private static Regex FolderNamePattern(string format)
     {
+        // Regex.Escape は { を \{ にするが } はそのままにするので、置き換える文字列は "\{order}" になる
         string p = Regex.Escape(format)
             .Replace(@"\{order}", "(.+)")
             .Replace(@"\{name}", "(.*)");

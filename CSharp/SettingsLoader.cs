@@ -5,37 +5,72 @@ using static ArrivalPlanMerger.Logger;
 
 namespace ArrivalPlanMerger;
 
-/// <summary>settings.json の読み込みと確認</summary>
+/// <summary>
+/// settings.json の読み込みと、設定の確認。
+/// </summary>
+/// <remarks>
+/// <para>読み込みは2段階に分けている。</para>
+/// <list type="bullet">
+///   <item><see cref="LoadRaw"/>: JSON として読むだけ（値の確認もパスの変換もしない）。ログの設定を取り出すのにも使う</item>
+///   <item><see cref="Load"/>: LoadRaw で読んだ後、値を確認し、相対パスを絶対パスに変換する。本番の処理はこちらを使う</item>
+/// </list>
+/// </remarks>
 internal static class SettingsLoader
 {
+    /// <summary>
+    /// settings.json を JSON として読む。値の確認や相対パスの変換はしない。
+    /// </summary>
+    /// <remarks>
+    /// <para>settings.json には // のコメントや、最後の項目の後ろのカンマを書いてもよい（手で編集しやすくするため）。</para>
+    /// <para>項目名は大文字・小文字も含めて正確に書く必要がある。知らない項目名があるとエラーにする。</para>
+    /// </remarks>
+    /// <param name="path">settings.json のパス</param>
+    /// <returns>読み込んだ設定（settings.json に書いていない項目は既定値）</returns>
+    /// <exception cref="InvalidOperationException">JSON として読めないとき、知らない項目名があるとき</exception>
     internal static Settings LoadRaw(string path)
     {
         var json = File.ReadAllText(path, Encoding.UTF8);
         var opt = new JsonSerializerOptions
         {
-            ReadCommentHandling = JsonCommentHandling.Skip,
-            AllowTrailingCommas = true,
+            ReadCommentHandling = JsonCommentHandling.Skip,   // // や /* */ のコメントを読み飛ばす
+            AllowTrailingCommas = true,                        // [ "A", "B", ] のような最後のカンマを許す
             // 知らない項目名はエラーにする（打ち間違いが黙って無視され、既定値で動いてしまうのを防ぐ）
             UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
         };
         try
         {
+            // ファイルの中身が "null" だけのときは null が返るので、それもエラーにする
             return JsonSerializer.Deserialize<Settings>(json, opt) ?? throw new InvalidOperationException("settings.json が読めません。");
         }
         catch (JsonException ex)
         {
+            // JsonException のメッセージは英語で分かりにくいので、よくある原因を日本語で添える
+            // （元のメッセージには行番号・位置が入っているので、それも残す）
             throw new InvalidOperationException(
                 "settings.json を読めません。項目名の打ち間違いや、カンマ・括弧・\" の過不足がないか確認してください。"
                 + Environment.NewLine + "  " + ex.Message, ex);
         }
     }
 
+    /// <summary>
+    /// settings.json を読み、値を確認して、相対パスを絶対パスに変換する。
+    /// </summary>
+    /// <remarks>
+    /// <para>相対パスは exe の場所ではなく、exe を実行したときのカレントフォルダを基準にする。
+    /// （例: バッチファイルで <c>cd /d D:\入荷</c> してから実行すると、"受信" は D:\入荷\受信 になる）</para>
+    /// <para>OldFolder だけは特別で、フォルダ名だけ（"old" など、\ や / を含まない）なら
+    /// 各オーダーフォルダの中のフォルダとして扱うため、ここでは変換しない。</para>
+    /// </remarks>
+    /// <param name="path">settings.json のパス</param>
+    /// <returns>確認済みで、パスを絶対パスに変換した設定</returns>
+    /// <exception cref="InvalidOperationException">設定に誤りがあるとき（誤りはすべてまとめてメッセージに入る）</exception>
     internal static Settings Load(string path)
     {
         var s = LoadRaw(path);
         Validate(s);
 
         // 相対パスは exe を実行したときのカレントフォルダを基準に絶対パスへ変換する
+        // （どのフォルダを基準にしたかが後から分かるよう、ログに残す）
         string baseDir = Environment.CurrentDirectory;
         Log($"カレントフォルダ: {baseDir}");
         s.InputFolder     = ToFullPath(s.InputFolder, baseDir);
@@ -43,10 +78,12 @@ internal static class SettingsLoader
         s.OrderRootFolder = ToFullPath(s.OrderRootFolder, baseDir);
         // OldFolder は「フォルダ名だけ」なら各オーダーフォルダの中、
         // それ以外の相対パス（.\old や ..\old など）はカレントフォルダ基準
+        // （絶対パスのときは Path.GetFullPath で変換しても同じパスのまま）
         if (!string.IsNullOrWhiteSpace(s.OldFolder) && s.OldFolder.IndexOfAny(new[] { '\\', '/' }) >= 0)
             s.OldFolder = ToFullPath(s.OldFolder, baseDir);
 
         // 受信フォルダと処理済フォルダが同じだと、毎回同じファイルを取り込み直してしまう
+        // （絶対パスに変換した後で、末尾の \ の有無や大文字・小文字の違いを無視して比べる）
         if (string.Equals(s.InputFolder.TrimEnd('\\', '/'), s.ProcessedFolder.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("settings.json の誤り: ProcessedFolder が InputFolder と同じです。別のフォルダを指定してください。");
         return s;
@@ -56,35 +93,49 @@ internal static class SettingsLoader
     /// 設定の誤りを起動時にまとめて確認する。
     /// 誤ったまま動かすと、フォルダの取り違えや「新規」の消失など、後から気づきにくい問題になるため止める
     /// </summary>
+    /// <remarks>
+    /// 誤りを1つ見つけるたびに止めるのではなく、全部確認してからまとめて例外にする。
+    /// 1つ直して実行したら次の誤りが出る、を繰り返さずに済むようにするため。
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">誤りが1つ以上あったとき（全部の誤りを箇条書きでメッセージに入れる）</exception>
     private static void Validate(Settings s)
     {
         var errors = new List<string>();
+        // ok が false なら message を誤りとして記録する
         void Require(bool ok, string message) { if (!ok) errors.Add(message); }
 
+        // フォルダ・見出し行
         Require(!string.IsNullOrWhiteSpace(s.InputFolder), "InputFolder が空です。");
         Require(!string.IsNullOrWhiteSpace(s.ProcessedFolder),
             "ProcessedFolder が空です。受信ファイルを処理済フォルダへ移動しないと、次の実行で同じファイルを取り込み直して「新規」が消えるため、必ず指定してください。");
         Require(!string.IsNullOrWhiteSpace(s.OrderRootFolder), "OrderRootFolder が空です。");
         Require(s.HeaderRow >= 1, "HeaderRow は 1 以上にしてください。");
 
+        // 列
         Require(s.OutputColumns.Count > 0, "OutputColumns が空です。");
         Require(!string.IsNullOrWhiteSpace(s.OrderNoColumn), "OrderNoColumn が空です。");
         // キー列が新しいファイルに無いと、全行が同じキーになって1行にまとまってしまう
+        // （分割CSV は OutputColumns の列だけになるので、キー列は OutputColumns に入っている必要がある）
         var notInOutput = s.KeyColumns.Where(k => !s.OutputColumns.Contains(k)).ToList();
         Require(notInOutput.Count == 0, $"KeyColumns の列が OutputColumns にありません: {string.Join(", ", notInOutput)}");
 
         // フォルダ名の形式。{order} が無い、または {name} より後ろにあると、オーダーフォルダの照合ができない
+        // （既存フォルダは「フォルダ名の先頭がオーダー番号で決まる部分と一致するか」で探すため）
         string fmt = s.OrderFolderNameFormat ?? "";
         int orderAt = fmt.IndexOf("{order}", StringComparison.Ordinal);
         int nameAt = fmt.IndexOf("{name}", StringComparison.Ordinal);
         Require(orderAt >= 0, "OrderFolderNameFormat に {order} がありません。");
         Require(orderAt < 0 || nameAt < 0 || orderAt < nameAt, "OrderFolderNameFormat の {order} は {name} より前に置いてください。");
+        // 完納の印が空だと、フォルダ名が変わらず「完納にしたかどうか」が区別できない
         Require(!s.CompleteMissingOrders || !string.IsNullOrWhiteSpace(s.CompletedFolderPrefix),
             "CompleteMissingOrders が true のときは CompletedFolderPrefix を空にできません。");
+        // 例えば形式が "【完納】{order}" だと、作ったばかりのフォルダも完納済みに見えてしまう
         Require(string.IsNullOrEmpty(s.CompletedFolderPrefix) || !fmt.StartsWith(s.CompletedFolderPrefix, StringComparison.OrdinalIgnoreCase),
             "OrderFolderNameFormat が CompletedFolderPrefix で始まっています。すべてのフォルダが完納扱いになります。");
 
         // 状態の列・最終更新日の列
+        // これらはツールが値を入れる列なので、受信ファイルから取り込む列（OutputColumns）と重なってはいけない
+        // また「新規」と「完納」が同じ文字だと、行の色や上書きの判定が区別できない
         Require(!string.IsNullOrWhiteSpace(s.StatusColumn), "StatusColumn が空です。");
         Require(!string.IsNullOrWhiteSpace(s.LastUpdatedColumn), "LastUpdatedColumn が空です。");
         Require(s.StatusColumn != s.LastUpdatedColumn, "StatusColumn と LastUpdatedColumn が同じです。");
@@ -93,27 +144,48 @@ internal static class SettingsLoader
         Require(!string.IsNullOrWhiteSpace(s.NewText), "NewText が空です。");
         Require(!string.IsNullOrWhiteSpace(s.CompletedText), "CompletedText が空です。");
         Require(s.NewText != s.CompletedText, "NewText と CompletedText が同じです。");
+        // 日時の書式は、実際に今の日時を書式に当てはめてみて確認する（マージの途中で失敗しないよう、ここで確かめる）
         try { _ = DateTime.Now.ToString(s.LastUpdatedFormat); }
         catch (FormatException) { errors.Add($"LastUpdatedFormat「{s.LastUpdatedFormat}」が日時の書式として正しくありません。"); }
 
-        // 色
+        // 色（"#RRGGBB" の16進数6桁。空なら色を付けない）
         foreach (var (key, value) in new[] { ("AddedRowColor", s.AddedRowColor), ("UntouchedRowColor", s.UntouchedRowColor) })
             Require(string.IsNullOrWhiteSpace(value) || Regex.IsMatch(value.Trim(), "^#[0-9A-Fa-f]{6}$"),
                 $"{key}「{value}」は \"#RRGGBB\" の形式で書いてください。");
 
+        // バックアップ・ファイル名
+        // BackupFolder が空だと、バックアップがオーダーフォルダの直下に作られて散らかるので、世代を残すときは必須
         Require(s.BackupGenerations <= 0 || !string.IsNullOrWhiteSpace(s.BackupFolder),
             "BackupGenerations が 1 以上のときは BackupFolder を空にできません。");
         Require(!string.IsNullOrWhiteSpace(s.SplitFileNameFormat), "SplitFileNameFormat が空です。");
         Require(!string.IsNullOrWhiteSpace(s.PlanFileName), "PlanFileName が空です。");
 
+        // 誤りがあれば、1行に1つずつ「・」を付けてまとめて出す
         if (errors.Count > 0)
             throw new InvalidOperationException("settings.json の誤り:" + Environment.NewLine
                 + string.Join(Environment.NewLine, errors.Select(e => "  ・" + e)));
     }
 
+    /// <summary>
+    /// 相対パスを baseDir 基準の絶対パスにする。絶対パスならそのまま（"." や ".." は整理される）。
+    /// 空のときは空のまま返す（空かどうかの確認は <see cref="Validate"/> で行うため、ここではエラーにしない）。
+    /// </summary>
     private static string ToFullPath(string path, string baseDir) =>
         string.IsNullOrWhiteSpace(path) ? path : Path.GetFullPath(path, baseDir);
 
+    /// <summary>
+    /// 設定の CsvEncoding の名前から文字コードを返す。
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    ///   <item>"utf-8" / "utf8" → UTF-8（BOM なし）</item>
+    ///   <item>"utf-8-bom" / "utf8bom" → UTF-8（BOM あり。Excel で CSV をダブルクリックして開くと文字化けしない）</item>
+    ///   <item>それ以外 → .NET の名前で探す（"shift_jis" など）。Shift_JIS を使うには、
+    ///         Main で CodePagesEncodingProvider を登録しておく必要がある</item>
+    /// </list>
+    /// <para>大文字・小文字は区別しない。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentException">知らない文字コード名のとき</exception>
     internal static Encoding GetEncoding(string name) => name.ToLowerInvariant() switch
     {
         "utf-8" or "utf8" => new UTF8Encoding(false),

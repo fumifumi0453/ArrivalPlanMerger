@@ -1,103 +1,236 @@
 namespace ArrivalPlanMerger;
 
-/// <summary>設定ファイル(settings.json)の内容</summary>
+/// <summary>
+/// 設定ファイル（settings.json）の内容。
+/// </summary>
+/// <remarks>
+/// <para>settings.json の項目名とこのクラスのプロパティ名は同じです。
+/// settings.json に無い項目は、ここに書いた初期値になります。
+/// 逆に、ここに無い項目名が settings.json にあると、打ち間違いとみなして起動時にエラーにします
+/// （<see cref="SettingsLoader.LoadRaw"/> を参照）。</para>
+/// <para>フォルダのパスは、絶対パスでも、exe を実行したときのカレントフォルダからの相対パスでも書けます。
+/// 相対パスは <see cref="SettingsLoader.Load"/> で絶対パスに直します。</para>
+/// <para>値の組み合わせが正しいか（必須の項目が空でないか、など）は <c>SettingsLoader.Validate</c> で確認します。</para>
+/// </remarks>
 public sealed class Settings
 {
-    /// <summary>処理対象のExcelを置くフォルダ</summary>
+    // ----------------------------------------------------------------
+    // 受信ファイル（取り込む Excel）
+    // ----------------------------------------------------------------
+
+    /// <summary>処理対象の Excel（*.xlsx）を置くフォルダ。この直下のファイルだけを読む（サブフォルダは見ない）。</summary>
     public string InputFolder { get; set; } = "";
-    /// <summary>処理が終わったExcelの移動先（必須。移動しないと次の実行で同じファイルを取り込み直してしまう）</summary>
+
+    /// <summary>
+    /// 処理が終わった Excel の移動先。必須。
+    /// 移動しないと次の実行で同じファイルを取り込み直してしまい、追加した行の「新規」が消えるため、空にはできない。
+    /// InputFolder と同じフォルダも不可（サブフォルダならよい）。
+    /// </summary>
     public string ProcessedFolder { get; set; } = "";
-    /// <summary>読み込むシート名（空なら先頭シート）</summary>
+
+    /// <summary>受信 Excel の読み込むシート名。空なら先頭のシート。</summary>
     public string SheetName { get; set; } = "";
-    /// <summary>見出し行の行番号（1始まり）</summary>
+
+    /// <summary>
+    /// 受信 Excel の見出し行の行番号（1始まり）。
+    /// 例えば 3 にすると、1〜2行目（表題など）は読まずに、3行目を見出し、4行目以降をデータとして読む。
+    /// </summary>
     public int HeaderRow { get; set; } = 1;
 
-    /// <summary>CSVに残す列（この順番で出力）</summary>
+    // ----------------------------------------------------------------
+    // 列・行の選び方とオーダー番号
+    // ----------------------------------------------------------------
+
+    /// <summary>
+    /// 分割CSVと入荷予定ファイルに残す列の名前（受信 Excel の見出しと同じ名前）。この順番で出力する。
+    /// KeyColumns に書いた列は、必ずここにも入れること（無いと起動時にエラー）。
+    /// </summary>
     public List<string> OutputColumns { get; set; } = new();
-    /// <summary>ファイル分割に使うオーダー番号の列名</summary>
+
+    /// <summary>オーダー番号の列名。この列の値ごとに分割CSVとオーダー別フォルダを分ける。値が空の行は読み飛ばす。</summary>
     public string OrderNoColumn { get; set; } = "";
-    /// <summary>オーダー名の列名（フォルダ名に使う。OutputColumns に無くてもよい。空ならオーダー番号だけ）</summary>
+
+    /// <summary>
+    /// オーダー名の列名。オーダー別フォルダの名前に使う（OrderFolderNameFormat の {name}）。
+    /// OutputColumns に入っていない列でもよい。空ならオーダー名を使わない。
+    /// 同じオーダー番号の行でオーダー名が違うときは、最初に見つかった空でない値を使う。
+    /// </summary>
     public string OrderNameColumn { get; set; } = "";
 
-    /// <summary>残す行の条件（すべて満たす行だけ残す。空なら全行）</summary>
+    /// <summary>
+    /// 残す行の条件。すべての条件を満たす行だけを残す（AND）。空なら全行を残す。
+    /// 条件の列は OutputColumns に無い列でもよい（受信 Excel の全列で判定する）。
+    /// </summary>
     public List<RowFilter> RowFilters { get; set; } = new();
 
-    /// <summary>オーダー別フォルダの親フォルダ</summary>
+    // ----------------------------------------------------------------
+    // オーダー別フォルダ
+    // ----------------------------------------------------------------
+
+    /// <summary>オーダー別フォルダの親フォルダ。この直下に「オーダー番号：オーダー名」のフォルダを置く。</summary>
     public string OrderRootFolder { get; set; } = "";
-    /// <summary>オーダー別フォルダが無いとき作るか（falseならスキップして警告）</summary>
+
+    /// <summary>オーダー別フォルダが無いときに作るか。false なら、そのオーダーは取り込まずにログに警告を出す。</summary>
     public bool CreateOrderFolderIfMissing { get; set; } = true;
-    /// <summary>オーダー別フォルダ名の形式。{order} と {name} が使える</summary>
+
+    /// <summary>
+    /// オーダー別フォルダ名の形式。{order} がオーダー番号、{name} がオーダー名に置き換わる。
+    /// 区切りの「：」は全角（Windows のフォルダ名に半角の「:」は使えない）。
+    /// {order} は必須で、{name} より前に置くこと（フォルダの照合を「番号＋区切り」で始まるかで行うため）。
+    /// </summary>
     public string OrderFolderNameFormat { get; set; } = "{order}：{name}";
-    /// <summary>今回の実行で分割ファイルが作られなかったオーダーのフォルダ名の前に、完納の印を付けるか</summary>
+
+    /// <summary>
+    /// 今回の実行で分割ファイルが1つも作られなかったオーダー（受信 Excel に載っていなかったオーダー）の
+    /// フォルダ名の前に、完納の印（CompletedFolderPrefix）を付けるか。フォルダの中のファイルは触らない。
+    /// </summary>
     public bool CompleteMissingOrders { get; set; } = true;
-    /// <summary>完納にしたフォルダ名の前に付ける文字</summary>
+
+    /// <summary>完納にしたフォルダ名の前に付ける文字。完納になったオーダーがまた来たら、この文字を外して使う。</summary>
     public string CompletedFolderPrefix { get; set; } = "【完納】";
-    /// <summary>分割CSVのファイル名。{order} と {timestamp} が使える</summary>
+
+    /// <summary>
+    /// 分割CSVのファイル名。{order} がオーダー番号、{timestamp} が処理した日時（yyyyMMdd_HHmmss）に置き換わる。
+    /// 同じ名前のファイルがあるときは _2, _3 … を付ける。
+    /// </summary>
     public string SplitFileNameFormat { get; set; } = "{order}_{timestamp}.csv";
-    /// <summary>マージに使った分割CSVの移動先。フォルダ名だけなら各オーダーフォルダの中、パス指定ならカレントフォルダ基準</summary>
+
+    /// <summary>
+    /// マージに使い終わった分割CSVの移動先。
+    /// 「old」のようにフォルダ名だけなら、各オーダーフォルダの中のそのフォルダ。
+    /// 「.\old」のように \ を含めて書くと、カレントフォルダ基準のフォルダの中に、オーダーフォルダ名のフォルダを作って移動する。
+    /// </summary>
     public string OldFolder { get; set; } = "old";
 
-    /// <summary>各オーダーフォルダ内の入荷予定ファイル名（Excel）</summary>
+    // ----------------------------------------------------------------
+    // 入荷予定ファイル
+    // ----------------------------------------------------------------
+
+    /// <summary>
+    /// 各オーダーフォルダの中の入荷予定ファイル名（Excel）。
+    /// 無いときは、同じ名前の .csv（以前の版の入荷予定ファイル）があればその内容を引き継いで作る。
+    /// </summary>
     public string PlanFileName { get; set; } = "入荷予定.xlsx";
-    /// <summary>入荷予定ファイルを新規作成するときのシート名</summary>
+
+    /// <summary>
+    /// 入荷予定の表のシート名。新しく作るときはこの名前にし、読み書きするときはこの名前のシートを使う
+    /// （無ければ先頭のシート）。Excel で「シートの挿入」をすると新しいシートは左側に入るので、
+    /// 先頭のシートを決め打ちせずに名前で探す。
+    /// </summary>
     public string PlanSheetName { get; set; } = "入荷予定";
-    /// <summary>最終更新日の列名（無ければ最後の列に追加）</summary>
+
+    /// <summary>最終更新日の列名。入荷予定ファイルに無ければ、最後の列に追加する。</summary>
     public string LastUpdatedColumn { get; set; } = "最終更新日";
-    /// <summary>最終更新日の書式</summary>
+
+    /// <summary>最終更新日の書式（.NET の日時書式）。行を追加・上書きしたときに、この書式で現在時刻を入れる。</summary>
     public string LastUpdatedFormat { get; set; } = "yyyy/MM/dd HH:mm:ss";
-    /// <summary>状態の列名（無ければ先頭の列に追加）</summary>
+
+    /// <summary>
+    /// 状態の列名。入荷予定ファイルに無ければ、先頭の列に追加する。
+    /// 追加した行 = NewText、上書きした行 = 空、今回更新しなかった行 = CompletedText を入れる。
+    /// </summary>
     public string StatusColumn { get; set; } = "状態";
-    /// <summary>今回のマージで更新しなかった行の状態の列に入れる文字</summary>
+
+    /// <summary>今回のマージで更新しなかった行（受信 Excel に載っていなかった行）の状態の列に入れる文字。</summary>
     public string CompletedText { get; set; } = "完納";
-    /// <summary>今回のマージで新しく追加した行の状態の列に入れる文字（後で上書きされたら消す）</summary>
+
+    /// <summary>
+    /// 今回のマージで新しく追加した行の状態の列に入れる文字。
+    /// 後の実行でその行が上書きされたら消す（同じ実行の中での上書きでは消さない）。
+    /// </summary>
     public string NewText { get; set; } = "新規";
-    /// <summary>状態が「完納」の行の背景色（"#RRGGBB"。空なら色を付けない）</summary>
+
+    /// <summary>状態が CompletedText（完納）の行の背景色。"#RRGGBB" の形式。空なら色を付けない。</summary>
     public string UntouchedRowColor { get; set; } = "#D9D9D9";
-    /// <summary>状態が「新規」の行の背景色（"#RRGGBB"。空なら色を付けない）</summary>
+
+    /// <summary>状態が NewText（新規）の行の背景色。"#RRGGBB" の形式。空なら色を付けない。</summary>
     public string AddedRowColor { get; set; } = "#FFFF00";
-    /// <summary>同じ行とみなす列。空なら、入荷予定ファイルと新しいファイルの両方にある列すべてで判定</summary>
+
+    /// <summary>
+    /// 入荷予定ファイルの行と受信 Excel の行を「同じ行」とみなすための列（例: オーダー番号と品番）。
+    /// 値が同じ行は上書き、無い行は追加する。比較では前後の空白を無視し、大文字・小文字を区別しない。
+    /// 空なら、入荷予定ファイルと受信 Excel の両方にある列すべてで判定する。
+    /// どれか1つでも値が空の行（例: 品番が空）は、照合にも取り込みにも使わない。
+    /// </summary>
     public List<string> KeyColumns { get; set; } = new();
 
-    /// <summary>CSVの文字コード（shift_jis / utf-8 / utf-8-bom）</summary>
+    // ----------------------------------------------------------------
+    // 文字コード・ログ・バックアップ
+    // ----------------------------------------------------------------
+
+    /// <summary>分割CSVと、以前の版の入荷予定ファイル（CSV）の文字コード。shift_jis / utf-8 / utf-8-bom。</summary>
     public string CsvEncoding { get; set; } = "shift_jis";
-    /// <summary>ログの保存日数（これより古いログは削除。0 なら削除しない）</summary>
+
+    /// <summary>ログの保存日数。起動するたびに、最終更新がこれより前のログファイルを削除する。0 なら削除しない。</summary>
     public int LogRetentionDays { get; set; } = 30;
-    /// <summary>1ファイルあたりのログの上限サイズ(KB)。超えたら _1, _2 … に切り替える（0 なら無制限）</summary>
+
+    /// <summary>
+    /// 1ファイルあたりのログの上限サイズ（KB）。起動したときにその日のログがこれを超えていたら、
+    /// yyyyMMdd_1.log, _2.log … と新しいファイルに切り替える。0 なら上限なし。
+    /// </summary>
     public int LogMaxSizeKB { get; set; } = 1024;
 
-    /// <summary>入荷予定ファイルのバックアップを残す世代数（0 ならバックアップしない）</summary>
+    /// <summary>
+    /// 入荷予定ファイルのバックアップを残す世代数。マージする前に日時付きでコピーし、
+    /// 受信ファイルの処理が成功したら、新しいものからこの数だけ残して古いものを消す。0 ならバックアップしない。
+    /// </summary>
     public int BackupGenerations { get; set; } = 10;
-    /// <summary>バックアップの保存先（各オーダーフォルダの中のフォルダ名）</summary>
+
+    /// <summary>バックアップの保存先。各オーダーフォルダの中のフォルダ名。</summary>
     public string BackupFolder { get; set; } = "backup";
 }
 
-/// <summary>行の抽出条件</summary>
+/// <summary>
+/// 行の抽出条件（settings.json の RowFilters の1件分）。
+/// </summary>
+/// <example>
+/// settings.json の書き方の例:
+/// <code>
+/// { "Column": "数量", "Operator": "NotEmpty" }
+/// { "Column": "区分", "Operator": "In", "Values": [ "入荷", "追加" ] }
+/// { "Column": "品番", "Operator": "Regex", "Value": "^A-" }
+/// </code>
+/// </example>
 public sealed class RowFilter
 {
-    /// <summary>判定する列名（OutputColumns に無い列も指定可）</summary>
+    /// <summary>判定する列名（受信 Excel の見出し）。OutputColumns に無い列も指定できる。</summary>
     public string Column { get; set; } = "";
-    /// <summary>Equals / NotEquals / Contains / NotContains / In / NotIn / Empty / NotEmpty / Regex</summary>
+
+    /// <summary>
+    /// 比べ方。
+    /// Equals（一致）/ NotEquals（不一致）/ Contains（含む）/ NotContains（含まない）/
+    /// In（Values のどれかと一致）/ NotIn（Values のどれとも不一致）/ Empty（空）/ NotEmpty（空でない）/
+    /// Regex（Value の正規表現に一致）。大文字・小文字は区別しない。
+    /// </summary>
     public string Operator { get; set; } = "Equals";
-    /// <summary>比較する値（In / NotIn は Values を使う）</summary>
+
+    /// <summary>比較する値（Equals / NotEquals / Contains / NotContains / Regex で使う）。</summary>
     public string Value { get; set; } = "";
+
+    /// <summary>比較する値の一覧（In / NotIn で使う）。</summary>
     public List<string> Values { get; set; } = new();
 
     private const StringComparison IgnoreCase = StringComparison.OrdinalIgnoreCase;
 
+    /// <summary>セルの値がこの条件を満たすか。</summary>
+    /// <param name="cell">判定するセルの値。前後の空白は無視する（null は空として扱う）。</param>
+    /// <exception cref="InvalidOperationException">Operator が上のどれでもないとき。</exception>
     public bool IsMatch(string cell)
     {
         cell = (cell ?? "").Trim();
         return Operator.ToLowerInvariant() switch
         {
-            // 大文字・小文字は区別しない
+            // 大文字・小文字は区別しない（例: "abc" と "ABC" は一致とみなす）
             "equals"      => string.Equals(cell, Value, IgnoreCase),
             "notequals"   => !string.Equals(cell, Value, IgnoreCase),
             "contains"    => cell.Contains(Value, IgnoreCase),
             "notcontains" => !cell.Contains(Value, IgnoreCase),
+            // Values の各値も前後の空白を無視して比べる
             "in"          => Values.Any(v => string.Equals(cell, v.Trim(), IgnoreCase)),
             "notin"       => !Values.Any(v => string.Equals(cell, v.Trim(), IgnoreCase)),
             "empty"       => cell.Length == 0,
             "notempty"    => cell.Length > 0,
+            // 正規表現は部分一致（全体と一致させたいときは ^ と $ を付ける）
             "regex"       => System.Text.RegularExpressions.Regex.IsMatch(cell, Value,
                                  System.Text.RegularExpressions.RegexOptions.IgnoreCase),
             _ => throw new InvalidOperationException($"RowFilters の Operator「{Operator}」は使えません。"),

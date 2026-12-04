@@ -2,20 +2,33 @@ using System.Text;
 
 namespace ArrivalPlanMerger;
 
-/// <summary>ログ（logs\yyyyMMdd.log）</summary>
+/// <summary>
+/// ログ。画面（コンソール）と、exe と同じフォルダの logs\yyyyMMdd.log の両方に書く。
+/// </summary>
+/// <remarks>
+/// <para>ほかのクラスからは <c>using static ArrivalPlanMerger.Logger;</c> を書いて、<c>Log("…")</c> だけで呼べるようにしている。</para>
+/// <para>ログの保存日数・上限サイズは設定から読むので、設定を読む前はファイルを開けない。
+/// そのため <see cref="Open"/> より前に出したメッセージはためておき、開いたときにまとめて書く。</para>
+/// <para>ログファイルは UTF-8（BOM なし）、改行は CRLF。1行ずつすぐ書き込む（途中で落ちても、そこまでのログは残る）。</para>
+/// </remarks>
 internal static class Logger
 {
+    // 開いているログファイル。Open する前と Close した後は null
     private static StreamWriter? _log;
 
     // ログを開く前に出したメッセージ（開いたときにまとめて書く）
     private static readonly List<string> _pendingLog = new();
 
+    /// <summary>
+    /// ログを1行出す。先頭に日時（yyyy/MM/dd HH:mm:ss）を付ける。
+    /// </summary>
+    /// <param name="message">メッセージ。エラーは "[エラー]"、警告は "[警告]" で始める決まりにしている（ログを検索しやすくするため）</param>
     internal static void Log(string message)
     {
         string line = $"{DateTime.Now:yyyy/MM/dd HH:mm:ss} {message}";
         Console.WriteLine(line);
         if (_log != null) _log.WriteLine(line);
-        else _pendingLog.Add(line);
+        else _pendingLog.Add(line);   // まだログファイルを開いていない
     }
 
     /// <summary>
@@ -23,11 +36,23 @@ internal static class Logger
     /// ・保存日数より古いログは削除する
     /// ・その日のログが上限サイズを超えていたら yyyyMMdd_1.log, _2.log … に切り替える
     /// </summary>
+    /// <remarks>
+    /// <para>ログファイルは日付ごと（実行した日の yyyyMMdd.log）。同じ日に何回実行しても、同じファイルに追記する。</para>
+    /// <para>上限サイズを超えたファイルには追記しないので、1つのファイルは上限サイズを大きく超えない
+    /// （1回の実行で出す分だけ超えることはある）。</para>
+    /// </remarks>
+    /// <param name="retentionDays">
+    /// 保存日数。最終更新日時がこの日数より前のログ（*.log）を削除する。0 以下なら削除しない。
+    /// 例: 30 なら、今日の30日前の0時より前に最後に書かれたログを削除する
+    /// </param>
+    /// <param name="maxSizeKB">1ファイルの上限サイズ（KB）。0 以下なら上限なし</param>
     internal static void Open(int retentionDays, int maxSizeKB)
     {
+        // logs フォルダは exe と同じ場所（カレントフォルダではない。どこから実行しても同じ場所にログが残るように）
         string dir = Path.Combine(AppContext.BaseDirectory, "logs");
         Directory.CreateDirectory(dir);
 
+        // 古いログを削除する（削除したファイル名は、ログを開いた後に書く）
         var deleted = new List<string>();
         if (retentionDays > 0)
         {
@@ -42,6 +67,8 @@ internal static class Logger
             }
         }
 
+        // 書き込むファイルを決める。yyyyMMdd.log が上限サイズ以上なら yyyyMMdd_1.log、それも上限以上なら _2.log … と、
+        // 上限に達していない（または、まだ無い）ファイルが見つかるまで番号を進める
         string baseName = DateTime.Now.ToString("yyyyMMdd");
         string path = Path.Combine(dir, baseName + ".log");
         long maxBytes = maxSizeKB > 0 ? maxSizeKB * 1024L : long.MaxValue;
@@ -52,13 +79,15 @@ internal static class Logger
         // （書けないと「別の実行中」をログに残せず、ロックの確認より前に失敗してしまう）
         var logStream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
         _log = new StreamWriter(logStream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" };
+
+        // 開く前にためておいたメッセージを書く
         foreach (var line in _pendingLog) _log.WriteLine(line);
         _pendingLog.Clear();
         if (deleted.Count > 0)
             Log($"古いログを削除: {string.Join(", ", deleted)}");
     }
 
-    /// <summary>ログを閉じる</summary>
+    /// <summary>ログを閉じる。開いていなければ何もしない（何度呼んでもよい）</summary>
     internal static void Close()
     {
         _log?.Dispose();

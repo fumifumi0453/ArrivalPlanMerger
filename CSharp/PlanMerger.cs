@@ -3,28 +3,68 @@ using static ArrivalPlanMerger.Logger;
 
 namespace ArrivalPlanMerger;
 
-/// <summary>入荷予定ファイルへのマージ（同じキーの行は上書き、無ければ追加）</summary>
+/// <summary>
+/// ⑥ 入荷予定ファイルへのマージ（同じキーの行は上書き、無ければ追加）。
+/// </summary>
+/// <remarks>
+/// <para>入荷予定ファイルの列の構成（既定の設定のとき）</para>
+/// <code>
+///   状態 | オーダー番号 | 品番 | 品名 | 数量 | 入荷予定日 | 最終更新日 | （手で追加した列など）
+/// </code>
+/// <list type="bullet">
+///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、この実行で来なかった行は「完納」</item>
+///   <item>最終更新日: 行を追加・上書きした日時（内容が同じでも上書きしたら更新する）</item>
+///   <item>受信ファイルに無い列（手で追加した列など）は、上書きしても元の値を残す</item>
+/// </list>
+/// <para>行の照合は「キー列」（設定の KeyColumns。既定はオーダー番号と品番）の値で行う。
+/// 大文字・小文字と、値の前後の空白は区別しない。</para>
+/// </remarks>
 internal static class PlanMerger
 {
+    /// <summary>
+    /// 分割した表（incoming）を入荷予定ファイルにマージして保存する。
+    /// </summary>
+    /// <remarks>
+    /// <para>処理の流れ</para>
+    /// <list type="number">
+    ///   <item>入荷予定ファイルを読む（無ければ、以前の CSV 版から引き継ぐか、新しく作る）。既存ファイルならバックアップを取る</item>
+    ///   <item>状態の列・最終更新日の列が無ければ足す</item>
+    ///   <item>キーで照合して、同じキーの行は上書き、無ければ最後に追加</item>
+    ///   <item>全行の状態の列を決め直す（この実行で追加・上書きした行は run に記録されている）</item>
+    ///   <item>Excel に書き込む（書式・色は <see cref="PlanFile.Write"/> で付ける）</item>
+    /// </list>
+    /// </remarks>
+    /// <param name="planPath">入荷予定ファイル（.xlsx）のパス</param>
+    /// <param name="incoming">このオーダーの分割した表（列は OutputColumns）</param>
+    /// <param name="s">設定</param>
+    /// <param name="enc">以前の CSV 版の入荷予定ファイルを読むときの文字コード</param>
+    /// <param name="run">この入荷予定ファイルについて、この実行で追加・上書きした行の記録（ここで書き足す）</param>
+    /// <param name="changes">この受信ファイルで行った変更の記録（作ったバックアップを書き足す）</param>
+    /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える）</returns>
+    /// <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いときなど</exception>
     internal static (int added, int updated) Merge(string planPath, Table incoming, Settings s, Encoding enc,
                                                           PlanRunState run, FileChanges changes)
     {
+        // 1. 入荷予定ファイルを読む
         Table plan;
         string csvPath = Path.ChangeExtension(planPath, ".csv");
         if (File.Exists(planPath))
         {
             plan = PlanFile.Read(planPath, s);
+            // 変更する前にバックアップを取る（失敗したら元に戻すときに消せるよう、作ったファイルを記録する）
             string? backup = PlanBackup.Create(planPath, s);
             if (backup != null) changes.CreatedBackups.Add(backup);
         }
         else if (File.Exists(csvPath))
         {
             // 以前の CSV 版の入荷予定ファイルがあれば、その内容を引き継いで Excel にする
+            // （CSV のファイルはそのまま残す。次回からは Excel の方があるので、CSV は読まない）
             plan = CsvFile.Read(csvPath, enc);
             Log($"CSV の入荷予定ファイルを Excel に移行: {csvPath} → {planPath}");
         }
         else
         {
+            // 入荷予定ファイルが無ければ、分割した表と同じ列で新しく作る
             plan = new Table();
             plan.Header.AddRange(incoming.Header);
             Log($"入荷予定ファイルが無いため新規作成: {planPath}");
@@ -34,18 +74,20 @@ internal static class PlanMerger
         if (plan.Header.Count == 0)
             plan.Header.AddRange(incoming.Header);
 
-        // 状態の列（今回更新しなかった行に「完納」を入れる）が無ければ先頭の列に追加する
+        // 2. 状態の列（今回更新しなかった行に「完納」を入れる）が無ければ先頭の列に追加する
+        //    既にあれば、その位置のまま使う（ユーザーが列を動かしていても、列名で探す）
         string statusCol = s.StatusColumn;
         bool statusInserted = false;
         if (plan.IndexOf(statusCol) < 0)
         {
             plan.Header.Insert(0, statusCol);
             foreach (var r in plan.Rows) r.Insert(0, "");
-            statusInserted = true;
+            statusInserted = true;   // Excel のシートにも列を挿入するよう、PlanFile.Write に伝える
         }
         int statusIdx = plan.IndexOf(statusCol);
 
         // 最終更新日の列が無ければ最後の列に追加する
+        // （既存の行の値は、下の「列数をそろえる」で空になる。上書きした行だけ日時が入る）
         string lastUpdatedCol = s.LastUpdatedColumn;
         bool lastUpdatedInserted = false;
         if (plan.IndexOf(lastUpdatedCol) < 0)
@@ -55,12 +97,17 @@ internal static class PlanMerger
         }
         int lastUpdatedIdx = plan.IndexOf(lastUpdatedCol);
 
+        // どの行も見出しと同じ列数にそろえる（足りない分は空文字）。以降は row[列番号] を範囲外を気にせず使える
         foreach (var r in plan.Rows)
             while (r.Count < plan.Header.Count) r.Add("");
 
         // 入荷予定ファイルの列順に合わせるための対応表（最終更新日・状態は取り込み対象外）
+        //   map[入荷予定ファイルの列番号] = 分割した表の列番号（分割した表に無い列は -1）
+        //   例: 入荷予定ファイルが「状態, オーダー番号, 品番, メモ, 最終更新日」、分割した表が「オーダー番号, 品番」なら
+        //       map = [-1, 0, 1, -1, -1]
         var map = plan.Header.Select((h, i) =>
             i == lastUpdatedIdx || i == statusIdx ? -1 : incoming.IndexOf(h)).ToArray();
+        // 分割した表にあって入荷予定ファイルに無い列（OutputColumns に後から列を足したときなど）は取り込めないので、知らせる
         var missing = incoming.Header.Where(h => plan.IndexOf(h) < 0).ToList();
         if (missing.Count > 0)
             Log($"[警告] 入荷予定ファイルに無い列は取り込みません: {string.Join(", ", missing)}");
@@ -71,6 +118,7 @@ internal static class PlanMerger
             : plan.Header.Where((h, i) => map[i] >= 0).ToList();
         if (keyCols.Count == 0)
             throw new InvalidOperationException($"入荷予定ファイルと新しいファイルに共通の列がありません: {planPath}");
+        // キー列の、入荷予定ファイルでの列番号
         var keyIdx = keyCols.Select(k =>
         {
             int i = plan.IndexOf(k);
@@ -78,6 +126,8 @@ internal static class PlanMerger
             return i;
         }).ToArray();
 
+        // 行のキー: キー列の値（前後の空白を除く）を、値に出てこない区切り文字（\u001F = 制御文字 US）でつないだ文字列
+        // （例えば "," でつなぐと、品番に "," が入っているときに別の行と同じキーになってしまうことがある）
         string KeyOf(List<string> row) =>
             string.Join("\u001F", keyIdx.Select(i => i < row.Count ? row[i].Trim() : ""));
 
@@ -99,6 +149,7 @@ internal static class PlanMerger
             if (!index.TryGetValue(k, out var list)) index[k] = list = new List<int>();
             list.Add(i);
         }
+        // 同じキーの行やキーが空の行は、手で編集したときなどにできることがある。処理は続けるが、気づけるよう警告を出す
         int dupKeys = index.Values.Count(v => v.Count > 1);
         if (dupKeys > 0)
             Log($"[警告] 入荷予定ファイルに同じキーの行があります（{dupKeys} 件）。同じキーの行はすべて上書きします: {planPath}");
@@ -106,10 +157,13 @@ internal static class PlanMerger
             Log($"[警告] 入荷予定ファイルにキー列（{string.Join("・", keyCols)}）が空の行があります（{emptyKeyRows} 行）。"
                 + $"これらの行は上書きしません: {planPath}");
 
+        // 3. キーで照合して、上書きまたは追加する
+        //    最終更新日は、このマージで追加・上書きした行すべてに同じ日時を入れる
         string now = DateTime.Now.ToString(s.LastUpdatedFormat);
         int added = 0, updated = 0, skippedEmptyKey = 0;
         foreach (var inRow in incoming.Rows)
         {
+            // 分割した表の行を、入荷予定ファイルの列の並びに並べ替える（入荷予定ファイルにしか無い列は空）
             var row = map.Select(m => m >= 0 ? inRow[m] : "").ToList();
             if (IsKeyEmpty(row)) { skippedEmptyKey++; continue; }
             string key = KeyOf(row);
@@ -127,12 +181,14 @@ internal static class PlanMerger
                     newRow[lastUpdatedIdx] = now;
                     plan.Rows[t] = newRow;
                 }
-                // 同じ実行の中で先に追加した行は「追加」のまま（黄色を消さない）
+                // 同じ実行の中で先に追加した行は「追加」のまま（「新規」を消さない）
+                // （例: 同じ行が2つの受信 Excel に載っていたとき、1つ目で追加、2つ目で上書きになるが、今回初めて来た行なので「新規」のまま）
                 if (!run.Added.Contains(key)) run.Updated.Add(key);
                 updated++;
             }
             else
             {
+                // 新しい行は最後に追加する。同じ表の中に同じキーの行が後から出てきたら、この行を上書きするよう索引にも入れる
                 row[lastUpdatedIdx] = now;
                 plan.Rows.Add(row);
                 index[key] = new List<int> { plan.Rows.Count - 1 };
@@ -143,10 +199,12 @@ internal static class PlanMerger
         if (skippedEmptyKey > 0)
             Log($"[警告] キー列（{string.Join("・", keyCols)}）が空の行は取り込みません: {skippedEmptyKey} 行");
 
-        // 状態の列（この実行の中で先に取り込んだ別のExcelの分も含めて判定する）
+        // 4. 状態の列（この実行の中で先に取り込んだ別のExcelの分も含めて判定する）
         //   追加した行       → 「新規」
         //   上書きした行     → 空（「新規」も消す）
         //   更新しなかった行 → 「完納」
+        //   キーが空の行は照合できないので「完納」
+        // 前回の実行で付いた「新規」「完納」も、ここで全行決め直す
         for (int i = 0; i < plan.Rows.Count; i++)
         {
             string k = IsKeyEmpty(plan.Rows[i]) ? "" : KeyOf(plan.Rows[i]);
@@ -157,6 +215,7 @@ internal static class PlanMerger
         }
 
 
+        // 5. Excel に書き込む（最終更新日の列は、今回足したときだけ位置を渡して、シートにも列を挿入してもらう）
         PlanFile.Write(planPath, plan, s, statusIdx, statusInserted, lastUpdatedInserted ? lastUpdatedIdx : -1);
         return (added, updated);
     }

@@ -4,18 +4,39 @@ using static ArrivalPlanMerger.Logger;
 namespace ArrivalPlanMerger;
 
 /// <summary>
-/// 入荷予定ファイル自動更新ツール。全体の流れ
+/// 入荷予定ファイル自動更新ツールの入口（Main）と、処理全体の流れ。
+/// </summary>
+/// <remarks>
+/// <para>全体の流れ</para>
+/// <code>
 ///   ① 受信 Excel を読む → ② 必要な列 → ③ 必要な行 → ④ オーダー番号で分ける
 ///   → ⑤ オーダー別フォルダへ → ⑥ 入荷予定ファイルにマージ → ⑦ 分割CSVを old へ
 ///   → ⑧ 来なかったオーダーのフォルダに【完納】
-/// 終了コード: 0 = 成功 / 1 = 一部失敗 / 2 = 設定エラーなど / 3 = 別の実行中
-/// </summary>
+/// </code>
+/// <para>①〜⑦ は受信 Excel 1つずつ（<see cref="ProcessFile"/>）、⑧ は全部の受信 Excel が終わった後に1回だけ行う。</para>
+/// <para>終了コード（タスクスケジューラーやバッチファイルから結果を判定するのに使う）</para>
+/// <list type="bullet">
+///   <item>0 = 成功（処理対象の Excel が無かったときも 0）</item>
+///   <item>1 = 一部失敗（失敗した受信 Excel は受信フォルダに残るので、次の実行で取り込み直す）</item>
+///   <item>2 = 設定エラーなど、処理を始められなかった</item>
+///   <item>3 = 別の ArrivalPlanMerger が実行中だったので、何もしなかった</item>
+/// </list>
+/// </remarks>
 internal static class Program
 {
+    /// <summary>入口。設定を読み、受信 Excel を順に処理して、最後に完納処理を行う。</summary>
+    /// <param name="args">
+    /// 1つ目に settings.json のパスを渡せる（省略したら exe と同じフォルダの settings.json）。
+    /// 例: <c>ArrivalPlanMerger.exe D:\設定\settings.json</c>
+    /// </param>
+    /// <returns>終了コード（クラスの説明を参照）</returns>
     private static int Main(string[] args)
     {
+        // Shift_JIS など、.NET の標準では使えない文字コードを使えるようにする（CSV の読み書き用）
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
+        // settings.json の場所。引数が無ければ exe と同じフォルダ
+        // （カレントフォルダではなく exe の場所にするのは、ショートカットやタスクスケジューラーから起動しても同じ設定を読むため）
         string settingsPath = args.Length > 0 ? args[0] : Path.Combine(AppContext.BaseDirectory, "settings.json");
         FileStream? runLock = null;
 
@@ -23,6 +44,7 @@ internal static class Program
         {
             var settings = LoadSettingsAndOpenLog(settingsPath);
 
+            // 二重起動の防止。ログを開いた後に行うので、「別の実行中」もログに残る
             runLock = TryLockRun();
             if (runLock == null)
             {
@@ -30,6 +52,7 @@ internal static class Program
                 return 3;
             }
 
+            // 受信フォルダの Excel を名前順に並べる（取り込む順番で「新規」「上書き」の結果が変わるため、順番を決めておく）
             var excelFiles = ListInputFiles(settings);
             if (excelFiles.Count == 0)
             {
@@ -39,13 +62,17 @@ internal static class Program
             Log($"読み込む順番: {string.Join(" → ", excelFiles.Select(Path.GetFileName))}");
 
             var encoding = SettingsLoader.GetEncoding(settings.CsvEncoding);
+
+            // 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、追加・上書きした行など）
             var ctx = new RunContext();
             int errorCount = 0;
             foreach (var file in excelFiles)
             {
+                // 1つ失敗しても残りは続ける（失敗したファイルの変更は ProcessFile の中で元に戻している）
                 if (!ProcessFile(file, settings, encoding, ctx)) errorCount++;
             }
 
+            // ⑧ 今回来なかったオーダーのフォルダに【完納】を付ける（エラーがあったときは行わない）
             int completeErrors = CompleteMissingOrders(settings, ctx, errorCount);
 
             Log($"完了: {excelFiles.Count - errorCount} 件成功 / {errorCount} 件失敗"
@@ -54,18 +81,33 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            // 設定の誤りなどは原因だけ、それ以外は調査できるよう詳細も出す
+            // 設定の誤りなど（InvalidOperationException）は原因のメッセージだけ、
+            // それ以外の想定外のエラーは、調査できるようスタックトレースなどの詳細も出す
             Log(ex is InvalidOperationException ? $"[致命的エラー] {ex.Message}" : $"[致命的エラー] {ex}");
             return 2;
         }
         finally
         {
+            // ロックとログは、どの終わり方でも必ず閉じる（ロックは閉じた時点で次の実行が取れるようになる）
             runLock?.Dispose();
             Logger.Close();
         }
     }
 
-    /// <summary>設定を読み、ログを開く。設定が読めなかったときも既定値でログを開いてエラーを残す</summary>
+    /// <summary>
+    /// 設定を読み、ログを開く。
+    /// </summary>
+    /// <remarks>
+    /// <para>ログの保存日数・上限サイズは設定から読むので、設定を読んでからログを開きたい。
+    /// しかし設定の誤りもログに残したいので、設定の確認（Load）が失敗しても finally でログは開く。</para>
+    /// <para>そのとき、項目の値の確認（Validate）を通らない設定でも、JSON として読めれば
+    /// ログの設定だけはそこから使う（LoadRaw）。JSON として読めなければ既定値でログを開く。</para>
+    /// <para>Load の中で出したログ（カレントフォルダなど）は、ログを開く前なので Logger がためておき、開いたときにまとめて書く。
+    /// 設定の誤りは例外のまま呼び出し元へ伝わり、ログを開いた後に Main の catch でログに書く。</para>
+    /// </remarks>
+    /// <param name="settingsPath">settings.json のパス</param>
+    /// <returns>確認済みで、相対パスを絶対パスに変換した設定</returns>
+    /// <exception cref="InvalidOperationException">設定に誤りがあるとき（呼び出し元で終了コード 2 にする）</exception>
     private static Settings LoadSettingsAndOpenLog(string settingsPath)
     {
         try
@@ -75,15 +117,23 @@ internal static class Program
         finally
         {
             var logSettings = new Settings();
-            try { logSettings = SettingsLoader.LoadRaw(settingsPath); } catch { }
+            try { logSettings = SettingsLoader.LoadRaw(settingsPath); } catch { }   // 読めなければ既定値のまま
             Logger.Open(logSettings.LogRetentionDays, logSettings.LogMaxSizeKB);
         }
     }
 
     /// <summary>
-    /// 同時に2つ動くと、同じ入荷予定ファイルを同時に書き換えて壊すおそれがあるので、ロックを取る。
-    /// 取れなければ null（ロックファイルは開いている間だけ有効。プロセスが落ちても OS が解放する）
+    /// 二重起動を防ぐロックを取る。取れなければ null。
     /// </summary>
+    /// <remarks>
+    /// <para>同時に2つ動くと、同じ入荷予定ファイルを同時に書き換えて壊したり、
+    /// 同じ受信ファイルを2回取り込んで「新規」が消えたりするおそれがある。</para>
+    /// <para>logs\ArrivalPlanMerger.lock を FileShare.None（ほかのプロセスは開けない）で開いておき、
+    /// 開いている間をロック中とする。ファイルがあるかどうかではなく「開いているか」で判定するので、
+    /// プロセスが異常終了しても OS がファイルを閉じてロックが外れる（ロックファイルを手で消す必要はない）。</para>
+    /// <para>logs フォルダは、この前に Logger.Open で作られている。</para>
+    /// </remarks>
+    /// <returns>ロックしたファイル（終了するまで閉じない）。別の実行がロック中なら null</returns>
     private static FileStream? TryLockRun()
     {
         try
@@ -93,26 +143,41 @@ internal static class Program
         }
         catch (IOException)
         {
+            // 別のプロセスが開いている（＝実行中）
             return null;
         }
     }
 
     /// <summary>
-    /// 受信ファイルの一覧。ファイル名の順に並べる
-    /// （数字は数値として比べる: 入荷2.xlsx → 入荷10.xlsx の順。エクスプローラーの「名前」順に近い並び）
+    /// 受信フォルダにある Excel（*.xlsx）の一覧を、ファイル名の順に並べて返す。
     /// </summary>
+    /// <remarks>
+    /// <para>数字は数値として比べる（入荷2.xlsx → 入荷10.xlsx の順。エクスプローラーの「名前」順に近い並び）。
+    /// 大文字・小文字は区別しない。PowerShell 版と同じ並びになるようにしている。</para>
+    /// <para>同じ行が複数の Excel に載っているときは、後に取り込んだ方の値が残るので、並び順は結果に影響する。</para>
+    /// </remarks>
     private static List<string> ListInputFiles(Settings s) =>
         Directory.GetFiles(s.InputFolder, "*.xlsx")
-            .Where(f => !Path.GetFileName(f).StartsWith("~$")) // Excelが開いているときのロックファイルを除外
+            .Where(f => !Path.GetFileName(f).StartsWith("~$")) // Excel でファイルを開いているときにできる一時ファイル（~$入荷.xlsx）を除外
             .OrderBy(f => FileUtil.NaturalSortKey(Path.GetFileName(f)), StringComparer.OrdinalIgnoreCase)
             .ToList();
 
     /// <summary>
-    /// 受信ファイル1つを処理する。成功したら true。
-    /// 失敗したら、このファイルで行った変更を元に戻す（次の実行で取り込み直すため）
+    /// 受信ファイル1つを処理する（①〜⑦ と、処理済フォルダへの移動）。
     /// </summary>
+    /// <remarks>
+    /// <para>成功したら、受信ファイルを処理済フォルダへ移動し、バックアップの古い世代を整理する。</para>
+    /// <para>失敗したら、このファイルで行った変更（入荷予定ファイル、old へ移した分割CSV、バックアップ、新しく作ったフォルダ）を
+    /// 元に戻し、受信ファイルは受信フォルダに残す。次の実行で最初から取り込み直すため。</para>
+    /// </remarks>
+    /// <param name="file">受信 Excel のパス</param>
+    /// <param name="s">設定</param>
+    /// <param name="enc">分割CSV の文字コード</param>
+    /// <param name="ctx">実行全体で共有する情報</param>
+    /// <returns>成功したら true、エラーがあったら false（エラーはログに出してあるので、呼び出し元では件数を数えるだけ）</returns>
     private static bool ProcessFile(string file, Settings s, Encoding enc, RunContext ctx)
     {
+        // このファイルで行った変更の記録（失敗したときに元に戻すため）
         var changes = new FileChanges();
         try
         {
@@ -135,20 +200,35 @@ internal static class Program
         }
     }
 
-    /// <summary>受信 Excel 1つ分の ①〜⑦</summary>
+    /// <summary>
+    /// 受信 Excel 1つ分の ①〜⑦。オーダーごとの ⑤〜⑦ は <see cref="MergeOrder"/> で行う。
+    /// </summary>
+    /// <remarks>
+    /// <para>処理の順番は「列を選ぶ（②）→ 行を絞る（③）」ではなく「行を絞る（③）→ オーダーで分ける（④）→ 列を選ぶ（②）」。
+    /// 絞り込みの条件やオーダー名には、出力しない列も使えるようにするため。</para>
+    /// </remarks>
+    /// <param name="excelPath">受信 Excel のパス</param>
+    /// <param name="s">設定</param>
+    /// <param name="enc">分割CSV の文字コード</param>
+    /// <param name="ctx">実行全体で共有する情報</param>
+    /// <param name="changes">このファイルで行った変更の記録（ここで行った変更を書き足していく）</param>
+    /// <exception cref="InvalidOperationException">必要な列が Excel に無いときなど</exception>
     private static void ProcessExcel(string excelPath, Settings s, Encoding enc, RunContext ctx, FileChanges changes)
     {
         Log($"--- {Path.GetFileName(excelPath)} ---");
 
-        // ① Excel を読み込む
+        // ① Excel を読み込む（すべてのセルを画面に見えている文字列のまま読む）
         var source = InputExcel.Read(excelPath, s.SheetName, s.HeaderRow);
         if (source.Header.Count == 0 && source.Rows.Count == 0)
         {
+            // シートが空。エラーにはせず、受信ファイルは処理済として移動する
             Log("データがありません。");
             return;
         }
 
         // 必要な列がそろっているか、フォルダを作ったり名前を変えたりする前に確認する
+        // （途中で列が足りないと分かると、それまでに作ったフォルダなどを元に戻す手間が増えるため、最初にまとめて確認する）
+        //   必要な列 = 出力する列 + オーダー番号の列 + オーダー名の列（指定があれば）+ 抽出条件に使う列
         var needed = new List<string>(s.OutputColumns) { s.OrderNoColumn };
         if (!string.IsNullOrWhiteSpace(s.OrderNameColumn)) needed.Add(s.OrderNameColumn);
         needed.AddRange(s.RowFilters.Select(f => f.Column));
@@ -162,40 +242,61 @@ internal static class Program
         Log($"行の抽出: {source.Rows.Count} 行 → {filtered.Rows.Count} 行");
 
         // ④ オーダー番号でファイルを分ける（オーダー名は残さない列でも使えるよう、元の全列で分ける）
-        //    Windows のフォルダ名と同じく、大文字・小文字は区別しない
+        //    Windows のフォルダ名と同じく、大文字・小文字は区別しない（"a1" と "A1" は同じオーダー）
+        //    オーダー番号が空の行は、どのオーダーにも入れない
         int orderIdx = filtered.IndexOf(s.OrderNoColumn);
         int nameIdx = string.IsNullOrWhiteSpace(s.OrderNameColumn) ? -1 : filtered.IndexOf(s.OrderNameColumn);
         var groups = filtered.Rows
             .Where(r => !string.IsNullOrWhiteSpace(r[orderIdx]))
             .GroupBy(r => r[orderIdx].Trim(), StringComparer.OrdinalIgnoreCase);
 
+        // 分割CSV のファイル名に付ける日時。1つの受信ファイルの中では同じ日時にそろえる
         string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
         foreach (var g in groups)
         {
+            // オーダー名は、そのオーダーの行のうち最初に空でない値を使う（行によって空のことがあるため）
             string name = nameIdx < 0 ? ""
                 : g.Select(r => r[nameIdx].Trim()).FirstOrDefault(v => v.Length > 0) ?? "";
 
+            // このオーダーの行だけの表（列はまだ全列）
             var groupTable = new Table();
             groupTable.Header.AddRange(filtered.Header);
             groupTable.Rows.AddRange(g);
 
-            // ② 必要な列だけに加工する
+            // ② 必要な列だけに加工する（列の並びは OutputColumns の順になる）
             var part = InputExcel.SelectColumns(groupTable, s.OutputColumns);
 
             MergeOrder(g.Key, name, part, timestamp, s, enc, ctx, changes);
         }
     }
 
-    /// <summary>オーダー1つ分の ⑤〜⑦</summary>
+    /// <summary>
+    /// オーダー1つ分の ⑤〜⑦。
+    /// 分割CSV をオーダー別フォルダに作り、入荷予定ファイルにマージして、分割CSV を old フォルダへ移す。
+    /// </summary>
+    /// <param name="order">オーダー番号（前後の空白を除いたもの）</param>
+    /// <param name="name">オーダー名（無ければ空文字）</param>
+    /// <param name="part">このオーダーの行だけ、必要な列だけにした表</param>
+    /// <param name="timestamp">分割CSV のファイル名に付ける日時</param>
+    /// <param name="s">設定</param>
+    /// <param name="enc">分割CSV の文字コード</param>
+    /// <param name="ctx">実行全体で共有する情報</param>
+    /// <param name="changes">この受信ファイルで行った変更の記録</param>
     private static void MergeOrder(string order, string name, Table part, string timestamp,
                                    Settings s, Encoding enc, RunContext ctx, FileChanges changes)
     {
         // ⑤ オーダー別フォルダ（オーダー番号：オーダー名）に移動する
+        //    フォルダが無く、作らない設定（CreateOrderFolderIfMissing = false）のときは null なので、このオーダーは飛ばす
         string? folder = OrderFolders.Get(s, order, name, ctx, changes);
         if (folder == null) return;
+
+        // 「今回分割ファイルを作ったフォルダ」として覚える（⑧ の完納処理で、ここに無いフォルダを完納にする）
+        // 比べやすいよう絶対パス・末尾の \ なしにそろえる。この受信ファイルで初めて加えたものは、失敗したとき外せるよう記録する
         string fullFolder = Path.GetFullPath(folder).TrimEnd('\\', '/');
         if (ctx.ProcessedFolders.Add(fullFolder)) changes.AddedFolders.Add(fullFolder);
 
+        // 分割CSV のファイル名（既定なら「{order}_{timestamp}.csv」）。
+        // オーダー番号にファイル名に使えない文字があれば _ に置き換え、同じ名前のファイルがあれば _2, _3 … を付ける
         string splitName = s.SplitFileNameFormat
             .Replace("{order}", FileUtil.SanitizeFileName(order))
             .Replace("{timestamp}", timestamp);
@@ -207,12 +308,16 @@ internal static class Program
             string planPath = Path.Combine(folder, s.PlanFileName);
 
             // エラーのときに元に戻せるよう、この受信ファイルで初めて触る入荷予定ファイルは変更前を覚えておく
+            //   ・ファイルの中身（無ければ null = この回で新しく作る）
+            //   ・この実行で追加・上書きした行の記録（無ければ null = この実行で初めて触る）
+            // 同じ受信ファイルで2回目に触るときは、1回目の前の状態を残したいので上書きしない
             if (!changes.PlanOriginals.ContainsKey(planPath))
             {
                 changes.PlanOriginals[planPath] = File.Exists(planPath) ? FileUtil.ReadAllBytesShared(planPath) : null;
                 changes.RunStateSnapshots[planPath] = ctx.RunStates.TryGetValue(planPath, out var before) ? before.Clone() : null;
             }
 
+            // この入荷予定ファイルについて、この実行で追加・上書きした行の記録（無ければ作る）
             if (!ctx.RunStates.TryGetValue(planPath, out var run))
                 ctx.RunStates[planPath] = run = new PlanRunState();
             var (added, updated) = PlanMerger.Merge(planPath, part, s, enc, run, changes);
@@ -220,28 +325,39 @@ internal static class Program
 
             // ⑦ マージに使った新しいファイルをオールドフォルダに移動する
             //    （同じ名前のファイルがあれば _2, _3 … を付けて、上書きしない）
+            //    OldFolder が絶対パスなら「OldFolder\オーダーフォルダ名\」、フォルダ名だけなら「オーダーフォルダ\OldFolder\」
             string oldFolder = Path.IsPathRooted(s.OldFolder)
                 ? Path.Combine(s.OldFolder, Path.GetFileName(folder))
                 : Path.Combine(folder, s.OldFolder);
             Directory.CreateDirectory(oldFolder);
             string movedTo = FileUtil.UniquePath(Path.Combine(oldFolder, Path.GetFileName(splitPath)));
             File.Move(splitPath, movedTo);
-            changes.MovedSplitFiles.Add(movedTo);
+            changes.MovedSplitFiles.Add(movedTo);   // 失敗したときに消せるよう、移動先を記録する
         }
         catch
         {
             // 途中で失敗したら、オーダーフォルダに分割ファイルを残さない
+            // （残すと、次の実行で取り込み直したときに同じ内容の分割ファイルが2つになる）
             try { if (File.Exists(splitPath)) File.Delete(splitPath); } catch { }
             throw;
         }
     }
 
     /// <summary>
-    /// ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に完納の印を付ける。失敗した件数を返す。
-    /// 次のときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない
-    ///   ・エラーがあった
-    ///   ・分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など）
+    /// ⑧ 今回分割ファイルが作られなかったオーダーは、フォルダ名の前に完納の印（既定は【完納】）を付ける。
     /// </summary>
+    /// <remarks>
+    /// <para>次のときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない</para>
+    /// <list type="bullet">
+    ///   <item>エラーがあった（失敗した受信ファイルに載っていたオーダーが、来なかったように見える）</item>
+    ///   <item>分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など。全オーダーが完納になってしまう）</item>
+    /// </list>
+    /// <para>設定の CompleteMissingOrders が false なら何もしない。</para>
+    /// </remarks>
+    /// <param name="s">設定</param>
+    /// <param name="ctx">実行全体で共有する情報（今回分割ファイルを作ったフォルダ）</param>
+    /// <param name="errorCount">失敗した受信ファイルの数</param>
+    /// <returns>フォルダ名を変更できなかった件数（行わなかったときは 0）</returns>
     private static int CompleteMissingOrders(Settings s, RunContext ctx, int errorCount)
     {
         if (!s.CompleteMissingOrders) return 0;
@@ -258,7 +374,13 @@ internal static class Program
         return OrderFolders.CompleteMissing(s, ctx.ProcessedFolders);
     }
 
-    /// <summary>処理が終わった受信ファイルを処理済フォルダへ移動する（ファイル名に日時を付ける）</summary>
+    /// <summary>
+    /// 処理が終わった受信ファイルを処理済フォルダへ移動する。
+    /// </summary>
+    /// <remarks>
+    /// ファイル名に日時を付ける（例: 入荷.xlsx → 入荷_20261204_093000.xlsx）。
+    /// 毎回同じ名前で届く受信ファイルでも、処理済フォルダで上書きせずに残すため。
+    /// </remarks>
     private static void MoveToProcessed(string file, Settings s)
     {
         Directory.CreateDirectory(s.ProcessedFolder);

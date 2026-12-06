@@ -28,7 +28,7 @@ $Config = @{
     # 見出し行の行番号（1始まり。見出しより上の行は捨てる）
     HeaderRow        = 1
 
-    # CSV に残す列（この順番で出力）
+    # CSV と入荷予定ファイルに残す列（この順番で出力。OrderNoColumn と KeyColumns の列は必ず入れる）
     OutputColumns    = @('オーダー番号', '品番', '品名', '数量', '入荷予定日')
     # ファイル分割に使う列
     OrderNoColumn    = 'オーダー番号'
@@ -1278,6 +1278,9 @@ Assert-Config ($Config.HeaderRow -ge 1) 'HeaderRow は 1 以上にしてくだ�
 
 Assert-Config (@($Config.OutputColumns).Count -gt 0) 'OutputColumns が空です。'
 Assert-Config (-not [string]::IsNullOrWhiteSpace($Config.OrderNoColumn)) 'OrderNoColumn が空です。'
+# オーダー番号の列が入荷予定ファイルに無いと、フォルダ名にすると同じになる別のオーダー（'A/1' と 'A_1' など）の行が
+# 混ざっても見分けられず、一方の行を上書きしたり「完納」にしたりしてしまう
+Assert-Config ([string]::IsNullOrWhiteSpace($Config.OrderNoColumn) -or $Config.OutputColumns -contains $Config.OrderNoColumn) ("OrderNoColumn の列「$($Config.OrderNoColumn)」が OutputColumns にありません。入荷予定ファイルで別のオーダーの行と見分けるために必要です。")
 # キー列が新しいファイルに無いと、全行が同じキーになって1行にまとまってしまう
 $notInOutput = @($Config.KeyColumns | Where-Object { $Config.OutputColumns -notcontains $_ })
 Assert-Config ($notInOutput.Count -eq 0) ('KeyColumns の列が OutputColumns にありません: ' + ($notInOutput -join ', '))

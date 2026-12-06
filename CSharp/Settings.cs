@@ -43,11 +43,14 @@ public sealed class Settings
 
     /// <summary>
     /// 分割CSVと入荷予定ファイルに残す列の名前（受信 Excel の見出しと同じ名前）。この順番で出力する。
-    /// KeyColumns に書いた列は、必ずここにも入れること（無いと起動時にエラー）。
+    /// OrderNoColumn の列と KeyColumns に書いた列は、必ずここにも入れること（無いと起動時にエラー）。
     /// </summary>
     public List<string> OutputColumns { get; set; } = new();
 
-    /// <summary>オーダー番号の列名。この列の値ごとに分割CSVとオーダー別フォルダを分ける。値が空の行は読み飛ばす。</summary>
+    /// <summary>
+    /// オーダー番号の列名。この列の値ごとに分割CSVとオーダー別フォルダを分ける。値が空の行は読み飛ばす。
+    /// OutputColumns にも入れること（入荷予定ファイルで別のオーダーの行と見分けるため。無いと起動時にエラー）。
+    /// </summary>
     public string OrderNoColumn { get; set; } = "";
 
     /// <summary>

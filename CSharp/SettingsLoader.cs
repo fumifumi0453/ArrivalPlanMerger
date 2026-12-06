@@ -114,6 +114,10 @@ internal static class SettingsLoader
         // 列
         Require(s.OutputColumns.Count > 0, "OutputColumns が空です。");
         Require(!string.IsNullOrWhiteSpace(s.OrderNoColumn), "OrderNoColumn が空です。");
+        // オーダー番号の列が入荷予定ファイルに無いと、フォルダ名にすると同じになる別のオーダー（"A/1" と "A_1" など）の行が
+        // 混ざっても見分けられず、一方の行を上書きしたり「完納」にしたりしてしまう
+        Require(string.IsNullOrWhiteSpace(s.OrderNoColumn) || s.OutputColumns.Contains(s.OrderNoColumn),
+            $"OrderNoColumn の列「{s.OrderNoColumn}」が OutputColumns にありません。入荷予定ファイルで別のオーダーの行と見分けるために必要です。");
         // キー列が新しいファイルに無いと、全行が同じキーになって1行にまとまってしまう
         // （分割CSV は OutputColumns の列だけになるので、キー列は OutputColumns に入っている必要がある）
         var notInOutput = s.KeyColumns.Where(k => !s.OutputColumns.Contains(k)).ToList();

@@ -43,14 +43,19 @@ internal static class OrderFolders
         // 別のオーダー番号が同じフォルダにならないか確かめる
         // （フォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
         //   そのまま進むと、先のオーダーのフォルダの名前を付け直して、2つのオーダーの行を1つの入荷予定ファイルに混ぜてしまう）
-        // 前回までの実行で作ったフォルダとの重なりは、マージのときに入荷予定ファイルのオーダー番号で確かめる（PlanMerger.Merge）
-        string prefix = OrderPrefix(s, order, desiredName);
-        string? other = ctx.OrderFolders.Keys.FirstOrDefault(o =>
-            !string.Equals(o, order, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(OrderPrefix(s, o, OrderFolderName(s, o, "")), prefix, StringComparison.OrdinalIgnoreCase));
-        if (other != null)
-            throw new InvalidOperationException(
-                $"オーダー番号「{other}」と「{order}」は、フォルダ名にすると同じ「{prefix}」になるため、別のフォルダに分けられません。オーダー番号を確認してください。");
+        // 前回までの実行で作ったフォルダとの重なりは、フォルダを探すとき（FindOrCreate）とマージのとき（PlanMerger.Merge）に、
+        // 入荷予定ファイルのオーダー番号で確かめる
+        // 既にこの実行で使ったオーダーは、使い始めたときに確かめているので、もう一度は確かめない
+        // （比べる先頭部分は、どちらのオーダーもオーダー名を空にして作る。PowerShell 版と同じ）
+        if (!ctx.OrderFolders.ContainsKey(order))
+        {
+            string prefix = OrderPrefix(s, order, OrderFolderName(s, order, ""));
+            string? other = ctx.OrderFolders.Keys.FirstOrDefault(o =>
+                string.Equals(OrderPrefix(s, o, OrderFolderName(s, o, "")), prefix, StringComparison.OrdinalIgnoreCase));
+            if (other != null)
+                throw new InvalidOperationException(
+                    $"オーダー番号「{other}」と「{order}」は、フォルダ名にすると同じ「{prefix}」になるため、別のフォルダに分けられません。オーダー番号を確認してください。");
+        }
 
         // 同じ実行の中で既に使ったフォルダがあれば、そのまま使う
         // （受信ファイルごとにオーダー名が違っても、実行の途中でフォルダ名を変えない。変えると先に取り込んだ行が「完納」になる）
@@ -79,7 +84,10 @@ internal static class OrderFolders
     /// 形式に {name} が無ければ、フォルダ名全体（desiredName）。
     /// </summary>
     /// <remarks>
-    /// 区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない。
+    /// <para>区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない。
+    /// 区切りが「-」のように番号にも出てくる文字だと、「A1-」は「A1-2-東京」の先頭にも一致する。
+    /// そのようなフォルダは、中の入荷予定ファイルのオーダー番号で見分ける（<see cref="FindOrCreate"/>）。</para>
+    /// <para>予約名のために前に _ が付いたフォルダ名（"_CON.1：東京"）は、_ を外してから比べる（<see cref="FileUtil.StripReservedMark"/>）。</para>
     /// </remarks>
     private static string OrderPrefix(Settings s, string order, string desiredName)
     {
@@ -90,6 +98,39 @@ internal static class OrderFolders
         return prefix.Length == 0 ? desiredName : prefix;   // 形式が {name} で始まるとき、全フォルダに一致しないように
     }
 
+    /// <summary>完納の印（CompletedFolderPrefix）を外したフォルダ名</summary>
+    private static string StripCompleted(Settings s, string folderName) =>
+        folderName.StartsWith(s.CompletedFolderPrefix, StringComparison.OrdinalIgnoreCase)
+            ? folderName.Substring(s.CompletedFolderPrefix.Length) : folderName;
+
+    /// <summary>完納の印と、予約名のために付けた _ を外したフォルダ名（オーダー番号と比べる部分）</summary>
+    private static string Bare(Settings s, string folderName) =>
+        FileUtil.StripReservedMark(StripCompleted(s, folderName));
+
+    /// <summary>
+    /// フォルダ名が、そのオーダー番号のフォルダの名前に見えるか（完納の印が付いていてもよい）。
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    ///   <item>今の形式    : 「番号：…」（オーダー番号で決まる先頭部分 <see cref="OrderPrefix"/> で始まる）</item>
+    ///   <item>以前の形式  : 「番号」だけ、「番号__…」、「[番号]…」</item>
+    /// </list>
+    /// 名前だけで比べるので、区切りが番号にも出てくる形式（「A1-」と「A1-2-東京」）や、フォルダ名にすると同じになる番号
+    /// （"A/1" と "A_1"）は見分けられない。それは入荷予定ファイルの中のオーダー番号で見分ける（<see cref="PlanMerger.OtherOrder"/>）。
+    /// </remarks>
+    /// <param name="s">設定</param>
+    /// <param name="folderName">フォルダ名（パスではなく名前だけ）</param>
+    /// <param name="order">オーダー番号</param>
+    internal static bool NameMatches(Settings s, string folderName, string order)
+    {
+        string n = Bare(s, folderName);
+        string orderPart = FileUtil.SanitizeFileName(order);   // 以前の形式のフォルダ名に入っているオーダー番号
+        return n.StartsWith(OrderPrefix(s, order, OrderFolderName(s, order, "")), StringComparison.OrdinalIgnoreCase)
+            || n.Equals(orderPart, StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith(orderPart + "__", StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("[" + orderPart + "]", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
     /// オーダー別フォルダを OrderRootFolder の中から探す。見つかれば名前を付け直し、無ければ作る。
     /// </summary>
@@ -98,7 +139,8 @@ internal static class OrderFolders
     /// <list type="number">
     ///   <item>付けたい名前（desiredName）のフォルダがあれば、それを使う</item>
     ///   <item>同じオーダー番号のフォルダ（オーダー名が違う、以前の形式、完納の印が付いている）があれば、desiredName に付け直して使う。
-    ///         付け直せなければ（中のファイルを開いているなど）、元の名前のまま使う</item>
+    ///         付け直せなければ（中のファイルを開いているなど）、元の名前のまま使う。
+    ///         ただし、中の入荷予定ファイルに別のオーダー番号の行があるフォルダは使わない（名前も変えない）</item>
     ///   <item>どれも無ければ、CreateOrderFolderIfMissing が true なら作る。false なら null（このオーダーは飛ばす）</item>
     /// </list>
     /// </remarks>
@@ -109,37 +151,44 @@ internal static class OrderFolders
     /// <returns>オーダー別フォルダのパス。フォルダが無く、作らない設定のときは null</returns>
     private static string? FindOrCreate(Settings s, string order, string desiredName, FileChanges changes)
     {
-        string orderPart = FileUtil.SanitizeFileName(order);   // 以前の形式のフォルダ名に入っているオーダー番号
         string desired = Path.Combine(s.OrderRootFolder, desiredName);
         if (Directory.Exists(desired)) return desired;   // Windows のフォルダ名は大文字・小文字を区別しないので、"a1：…" も見つかる
 
         // フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「A1_2：」）
         string orderPrefix = OrderPrefix(s, order, desiredName);
 
-        // 完納の印を外したフォルダ名
-        string StripCompleted(string n) =>
-            n.StartsWith(s.CompletedFolderPrefix, StringComparison.OrdinalIgnoreCase)
-                ? n.Substring(s.CompletedFolderPrefix.Length) : n;
+        // フォルダの入荷予定ファイルにある、別のオーダー番号（無ければ null）
+        // 読めないとき（開いている・壊れているなど）は、ここでは判断しない（マージのときにもう一度確かめて、エラーにする）
+        string? OtherOrderIn(string dir)
+        {
+            string planPath = Path.Combine(dir, s.PlanFileName);
+            if (!File.Exists(planPath)) return null;
+            try { return PlanMerger.OtherOrder(PlanFile.Read(planPath, s), s, order, Path.GetFileName(dir)); }
+            catch (Exception) { return null; }
+        }
 
         // 同じオーダー番号の既存フォルダ（完納になったフォルダも含む）
-        //   ・今の形式    : 「番号：…」
-        //   ・以前の形式  : 「番号」だけ、「番号__…」、「[番号]…」
         // 完納になったオーダーがまた来たら、完納の印を外して使う
         var existing = Directory.Exists(s.OrderRootFolder)
             ? Directory.GetDirectories(s.OrderRootFolder)
-                .Where(d =>
-                {
-                    string n = StripCompleted(Path.GetFileName(d));
-                    return n.StartsWith(orderPrefix, StringComparison.OrdinalIgnoreCase)
-                        || n.Equals(orderPart, StringComparison.OrdinalIgnoreCase)
-                        || n.StartsWith(orderPart + "__", StringComparison.OrdinalIgnoreCase)
-                        || n.StartsWith("[" + orderPart + "]", StringComparison.OrdinalIgnoreCase);
-                })
+                .Where(d => NameMatches(s, Path.GetFileName(d), order))
                 // 完納でないフォルダ、今の形式のフォルダを優先する
-                .OrderBy(d => Path.GetFileName(d) == StripCompleted(Path.GetFileName(d)) ? 0 : 1)
-                .ThenBy(d => StripCompleted(Path.GetFileName(d)).StartsWith(orderPrefix, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .OrderBy(d => Path.GetFileName(d) == StripCompleted(s, Path.GetFileName(d)) ? 0 : 1)
+                .ThenBy(d => Bare(s, Path.GetFileName(d)).StartsWith(orderPrefix, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
                 .ToList()
             : new List<string>();
+
+        // 別のオーダーの入荷予定ファイルが入っているフォルダは使わない（名前も変えない）
+        // （"A/1" と "A_1" のようにフォルダ名にすると同じになるオーダー番号や、区切りが「-」の形式での「A1-2-…」と「A1」など。
+        //   名前を付け直してしまうと、別のオーダーのフォルダから完納の印が外れたり、名前が変わったりする）
+        existing = existing.Where(d =>
+        {
+            string? other = OtherOrderIn(d);
+            if (other != null)
+                Log($"[警告] フォルダ {Path.GetFileName(d)} には別のオーダー番号「{other}」の入荷予定ファイルがあるため、"
+                    + $"オーダー {order} のフォルダとして使いません。");
+            return other == null;
+        }).ToList();
 
         // 同じオーダー番号のフォルダが複数あるときは、優先順の先頭だけを使う（ほかのフォルダはそのまま残す）
         if (existing.Count > 1)

@@ -6,10 +6,9 @@ namespace ArrivalPlanMerger;
 /// ログ。画面（コンソール）と、exe と同じフォルダの logs\yyyyMMdd.log の両方に書く。
 /// </summary>
 /// <remarks>
-/// exe の場所に logs フォルダを作れない・書き込めないとき（Program Files に置いた場合など）は、
+/// <para>exe の場所に logs フォルダを作れない・書き込めないとき（Program Files に置いた場合など）は、
 /// %LOCALAPPDATA%\ArrivalPlanMerger\logs に書く。どちらにも書けなければ画面にだけ出す。
-/// </remarks>
-/// <remarks>
+/// 二重起動を防ぐロックファイルは、ログの場所によらず exe と同じフォルダの logs に置く（Program.TryLockRun）。</para>
 /// <para>ほかのクラスからは <c>using static ArrivalPlanMerger.Logger;</c> を書いて、<c>Log("…")</c> だけで呼べるようにしている。</para>
 /// <para>ログの保存日数・上限サイズは設定から読むので、設定を読む前はファイルを開けない。
 /// そのため <see cref="Open"/> より前に出したメッセージはためておき、開いたときにまとめて書く。</para>
@@ -22,12 +21,6 @@ internal static class Logger
 
     // ログを開く前に出したメッセージ（開いたときにまとめて書く）
     private static readonly List<string> _pendingLog = new();
-
-    /// <summary>
-    /// ログを書いているフォルダ。<see cref="Open"/> で決まる。どこにも書けなかったときは null。
-    /// 二重起動を防ぐロックファイルも、このフォルダに作る。
-    /// </summary>
-    internal static string? LogDirectory { get; private set; }
 
     /// <summary>
     /// ログを1行出す。先頭に日時（yyyy/MM/dd HH:mm:ss）を付ける。
@@ -60,17 +53,17 @@ internal static class Logger
     {
         // logs フォルダは exe と同じ場所（カレントフォルダではない。どこから実行しても同じ場所にログが残るように）。
         // 書けなければ %LOCALAPPDATA%\ArrivalPlanMerger\logs
+        // （%LOCALAPPDATA% のフォルダが無いアカウントでは GetFolderPath が空文字を返す。
+        //   そのまま使うとカレントフォルダの下に作ってしまうので、候補にしない）
         var failures = new List<string>();
-        foreach (var dir in new[]
-        {
-            Path.Combine(AppContext.BaseDirectory, "logs"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ArrivalPlanMerger", "logs"),
-        })
+        var dirs = new List<string> { Path.Combine(AppContext.BaseDirectory, "logs") };
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (localAppData.Length > 0) dirs.Add(Path.Combine(localAppData, "ArrivalPlanMerger", "logs"));
+        foreach (var dir in dirs)
         {
             try
             {
                 OpenIn(dir, retentionDays, maxSizeKB);
-                LogDirectory = dir;
                 break;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -110,16 +103,28 @@ internal static class Logger
         for (int n = 1; File.Exists(path) && new FileInfo(path).Length >= maxBytes; n++)
             path = Path.Combine(dir, $"{baseName}_{n}.log");
 
+        // 削除したログの名前は、開く前のメッセージとして一緒に書く
+        if (deleted.Count > 0)
+            Log($"古いログを削除: {string.Join(", ", deleted)}");
+
         // ほかのプロセス（同時に起動されたもう1つ）も同じログに書けるよう、共有モードで開く
         // （書けないと「別の実行中」をログに残せず、ロックの確認より前に失敗してしまう）
         var logStream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-        _log = new StreamWriter(logStream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" };
+        var writer = new StreamWriter(logStream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" };
 
-        // 開く前にためておいたメッセージを書く
-        foreach (var line in _pendingLog) _log.WriteLine(line);
+        // 開く前にためておいたメッセージを書く。書けなければ閉じてから例外を投げ、次の候補のフォルダを試してもらう
+        // （_log に入れるのは書けた後。途中で失敗したファイルを開いたままにしない）
+        try
+        {
+            foreach (var line in _pendingLog) writer.WriteLine(line);
+        }
+        catch
+        {
+            try { writer.Dispose(); } catch { /* 閉じるときの書き込みも失敗することがある（ファイルは閉じられる） */ }
+            throw;
+        }
+        _log = writer;
         _pendingLog.Clear();
-        if (deleted.Count > 0)
-            Log($"古いログを削除: {string.Join(", ", deleted)}");
     }
 
     /// <summary>ログを閉じる。開いていなければ何もしない（何度呼んでもよい）</summary>

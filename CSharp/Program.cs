@@ -131,18 +131,37 @@ internal static class Program
     /// <para>logs\ArrivalPlanMerger.lock を FileShare.None（ほかのプロセスは開けない）で開いておき、
     /// 開いている間をロック中とする。ファイルがあるかどうかではなく「開いているか」で判定するので、
     /// プロセスが異常終了しても OS がファイルを閉じてロックが外れる（ロックファイルを手で消す必要はない）。</para>
-    /// <para>logs フォルダは、この前に Logger.Open で作られている（exe の場所に作れなければ %LOCALAPPDATA% の方）。</para>
+    /// <para>ロックファイルは、ログを %LOCALAPPDATA% に書いているときも、必ず exe と同じフォルダの logs に置く
+    /// （ユーザーごとのフォルダに置くと、別のユーザーやタスクスケジューラーの実行と、互いにロックが見えなくなる）。</para>
+    /// <para>exe のフォルダに書き込めない（Program Files に置いた場合など）ときは、既にあるロックファイルを読み取り用に開いてロックする
+    /// （FileShare.None なので、読み取り用でもほかのプロセスは開けない）。ロックファイルも無ければ、処理を始めない。</para>
     /// </remarks>
     /// <returns>ロックしたファイル（終了するまで閉じない）。別の実行がロック中なら null</returns>
-    /// <exception cref="InvalidOperationException">ログフォルダが無く、ロックファイルを作れないとき</exception>
+    /// <exception cref="InvalidOperationException">ロックファイルを作れず、開けもしないとき</exception>
     private static FileStream? TryLockRun()
     {
-        string dir = Logger.LogDirectory
-            ?? throw new InvalidOperationException("ログフォルダに書き込めないため、二重起動を防ぐロックファイルを作れません。");
+        string dir = Path.Combine(AppContext.BaseDirectory, "logs");
+        string path = Path.Combine(dir, "ArrivalPlanMerger.lock");
+        try { Directory.CreateDirectory(dir); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* 作れなくても、既にあれば下で開ける */ }
         try
         {
-            return new FileStream(Path.Combine(dir, "ArrivalPlanMerger.lock"),
-                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            try
+            {
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 書き込めないフォルダ・ファイル。ロックファイルが既にあれば、読み取り用に開いてロックする
+                return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or FileNotFoundException
+                                       or DirectoryNotFoundException or PathTooLongException)
+        {
+            throw new InvalidOperationException(
+                $"二重起動を防ぐロックファイル {path} を作れません。exe と同じフォルダの logs フォルダに書き込めるようにするか、"
+                + $"書き込める権限で一度実行してロックファイルを作ってください。({ex.Message})");
         }
         catch (IOException)
         {

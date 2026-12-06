@@ -65,6 +65,17 @@ internal static class FileUtil
         return safe;
     }
 
+    /// <summary>
+    /// <see cref="SafeFileName"/> が予約名のために前に付けた _ を外した名前（付いていなければそのまま）。
+    /// </summary>
+    /// <remarks>
+    /// 既存フォルダの名前を、オーダー番号で決まる先頭部分（<see cref="SanitizeFileName"/> で作る）と比べるときに使う。
+    /// 例: "_CON.1：東京" → "CON.1：東京"、"_A1：東京" → "_A1：東京"（A1 は予約名ではないので、そのまま）
+    /// </remarks>
+    internal static string StripReservedMark(string name) =>
+        name.Length > 1 && name[0] == '_' && ReservedNames.Contains(name.Substring(1).Split('.')[0].TrimEnd())
+            ? name.Substring(1) : name;
+
     /// <summary>Windows の予約名（ファイル名・フォルダ名に使えない名前）。大文字・小文字は区別しない</summary>
     private static readonly HashSet<string> ReservedNames = new(
         new[] { "CON", "PRN", "AUX", "NUL" }

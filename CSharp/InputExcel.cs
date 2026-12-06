@@ -62,7 +62,7 @@ internal static class InputExcel
     /// <para>基本は ClosedXML の GetFormattedString（セルの表示形式どおりの文字列）。</para>
     /// <para>ただし日付・時刻の表示形式のうち、ClosedXML では日本語版 Excel と同じに表示できないもの
     /// （14番「2026/12/4」が「12/4/2026」になる、31番「2026年12月4日」がシリアル値になる、和暦・曜日の aaa が形式の文字列のまま出る など）は、
-    /// <see cref="ExcelDateText"/> で日本語版 Excel の見え方にする（Excel 本体で読む PowerShell 版と同じ結果になる）。</para>
+    /// <see cref="ExcelDateText"/> で日本語版 Excel の見え方にする。</para>
     /// <para>入荷予定ファイルを読むとき（<see cref="PlanFile.Read"/>）も、手で入力した日付のためにこれを使う。</para>
     /// </remarks>
     /// <param name="cell">セル</param>

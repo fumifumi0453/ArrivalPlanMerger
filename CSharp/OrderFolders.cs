@@ -46,7 +46,7 @@ internal static class OrderFolders
         // 前回までの実行で作ったフォルダとの重なりは、フォルダを探すとき（FindOrCreate）とマージのとき（PlanMerger.Merge）に、
         // 入荷予定ファイルのオーダー番号で確かめる
         // 既にこの実行で使ったオーダーは、使い始めたときに確かめているので、もう一度は確かめない
-        // （比べる先頭部分は、どちらのオーダーもオーダー名を空にして作る。PowerShell 版と同じ）
+        // （比べる先頭部分は、どちらのオーダーもオーダー名を空にして作る。オーダー名で結果が変わらないように）
         if (!ctx.OrderFolders.ContainsKey(order))
         {
             string prefix = OrderPrefix(s, order, OrderFolderName(s, order, ""));

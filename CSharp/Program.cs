@@ -175,7 +175,7 @@ internal static class Program
     /// </summary>
     /// <remarks>
     /// <para>数字は数値として比べる（入荷2.xlsx → 入荷10.xlsx の順。エクスプローラーの「名前」順に近い並び）。
-    /// 大文字・小文字は区別しない。PowerShell 版と同じ並びになるようにしている。</para>
+    /// 大文字・小文字は区別しない。</para>
     /// <para>同じ行が複数の Excel に載っているときは、後に取り込んだ方の値が残るので、並び順は結果に影響する。</para>
     /// </remarks>
     private static List<string> ListInputFiles(Settings s) =>

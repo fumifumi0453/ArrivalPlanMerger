@@ -19,7 +19,8 @@ namespace ArrivalPlanMerger;
 ///        ↓ また来たら、印を外す
 ///   A1_2：東京工場
 /// </code>
-/// <para>フォルダ名に使えない文字（\ / : * ? " &lt; &gt; | など）は _ に置き換える。</para>
+/// <para>フォルダ名に使えない文字（\ / : * ? " &lt; &gt; | など）は _ に置き換える。
+/// 末尾の「.」と空白や、CON などの予約名も _ で直す（<see cref="FileUtil.SafeFileName"/>）。</para>
 /// </remarks>
 internal static class OrderFolders
 {
@@ -34,9 +35,22 @@ internal static class OrderFolders
     /// <param name="ctx">実行全体で共有する情報（この実行で使ったフォルダを覚えておく）</param>
     /// <param name="changes">この受信ファイルで行った変更の記録（新しく作ったフォルダを書き足す）</param>
     /// <returns>オーダー別フォルダのパス。フォルダが無く、作らない設定のときは null</returns>
+    /// <exception cref="InvalidOperationException">この実行で先に処理した別のオーダー番号と、同じフォルダになるとき</exception>
     internal static string? Get(Settings s, string order, string name, RunContext ctx, FileChanges changes)
     {
         string desiredName = OrderFolderName(s, order, name);
+
+        // 別のオーダー番号が同じフォルダにならないか確かめる
+        // （フォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
+        //   そのまま進むと、先のオーダーのフォルダの名前を付け直して、2つのオーダーの行を1つの入荷予定ファイルに混ぜてしまう）
+        // 前回までの実行で作ったフォルダとの重なりは、マージのときに入荷予定ファイルのオーダー番号で確かめる（PlanMerger.Merge）
+        string prefix = OrderPrefix(s, order, desiredName);
+        string? other = ctx.OrderFolders.Keys.FirstOrDefault(o =>
+            !string.Equals(o, order, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(OrderPrefix(s, o, OrderFolderName(s, o, "")), prefix, StringComparison.OrdinalIgnoreCase));
+        if (other != null)
+            throw new InvalidOperationException(
+                $"オーダー番号「{other}」と「{order}」は、フォルダ名にすると同じ「{prefix}」になるため、別のフォルダに分けられません。オーダー番号を確認してください。");
 
         // 同じ実行の中で既に使ったフォルダがあれば、そのまま使う
         // （受信ファイルごとにオーダー名が違っても、実行の途中でフォルダ名を変えない。変えると先に取り込んだ行が「完納」になる）
@@ -55,10 +69,26 @@ internal static class OrderFolders
 
     /// <summary>
     /// 形式（OrderFolderNameFormat）にオーダー番号・オーダー名を入れたフォルダ名。
-    /// フォルダ名に使えない文字は _ に置き換え、前後の空白を除く（オーダー名が空のとき「A1_2：」のように末尾が区切りになることはある）。
+    /// 前後の空白を除き、フォルダ名に使えない文字・名前を直す（オーダー名が空のとき「A1_2：」のように末尾が区切りになることはある）。
     /// </summary>
     private static string OrderFolderName(Settings s, string order, string name) =>
-        FileUtil.SanitizeFileName(s.OrderFolderNameFormat.Replace("{order}", order).Replace("{name}", name)).Trim();
+        FileUtil.SafeFileName(s.OrderFolderNameFormat.Replace("{order}", order).Replace("{name}", name).Trim());
+
+    /// <summary>
+    /// フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「A1_2：」）。
+    /// 形式に {name} が無ければ、フォルダ名全体（desiredName）。
+    /// </summary>
+    /// <remarks>
+    /// 区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない。
+    /// </remarks>
+    private static string OrderPrefix(Settings s, string order, string desiredName)
+    {
+        int nameAt = s.OrderFolderNameFormat.IndexOf("{name}", StringComparison.Ordinal);
+        string prefix = nameAt >= 0
+            ? FileUtil.SanitizeFileName(s.OrderFolderNameFormat.Substring(0, nameAt).Replace("{order}", order))
+            : desiredName;
+        return prefix.Length == 0 ? desiredName : prefix;   // 形式が {name} で始まるとき、全フォルダに一致しないように
+    }
 
     /// <summary>
     /// オーダー別フォルダを OrderRootFolder の中から探す。見つかれば名前を付け直し、無ければ作る。
@@ -84,12 +114,7 @@ internal static class OrderFolders
         if (Directory.Exists(desired)) return desired;   // Windows のフォルダ名は大文字・小文字を区別しないので、"a1：…" も見つかる
 
         // フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「A1_2：」）
-        // 区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない
-        int nameAt = s.OrderFolderNameFormat.IndexOf("{name}", StringComparison.Ordinal);
-        string orderPrefix = nameAt >= 0
-            ? FileUtil.SanitizeFileName(s.OrderFolderNameFormat.Substring(0, nameAt).Replace("{order}", order))
-            : desiredName;
-        if (orderPrefix.Length == 0) orderPrefix = desiredName;   // 形式が {name} で始まるとき、全フォルダに一致しないように
+        string orderPrefix = OrderPrefix(s, order, desiredName);
 
         // 完納の印を外したフォルダ名
         string StripCompleted(string n) =>

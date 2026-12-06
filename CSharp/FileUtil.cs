@@ -41,6 +41,38 @@ internal static class FileUtil
     }
 
     /// <summary>
+    /// ファイル・フォルダを作るときの名前にする。<see cref="SanitizeFileName"/> に加えて、Windows で困る名前も直す。
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    ///   <item>末尾の「.」と空白は _ にする。Windows は末尾の「.」と空白を無視するので、
+    ///         "A1." が "A1" と同じフォルダになったり、".." が親フォルダになったりするため</item>
+    ///   <item>予約名（CON・PRN・AUX・NUL・COM1〜9・LPT1〜9。"CON.csv" のような拡張子付きも）は前に _ を付ける。
+    ///         Windows ではファイル名・フォルダ名に使えないため</item>
+    ///   <item>空なら "_"</item>
+    /// </list>
+    /// <para>例: "A1." → "A1_"、".." → "__"、"CON" → "_CON"</para>
+    /// <para>名前の先頭部分だけを比べるとき（既存フォルダの照合）は、末尾が変わると比べられないので <see cref="SanitizeFileName"/> を使う。</para>
+    /// </remarks>
+    internal static string SafeFileName(string name)
+    {
+        var chars = SanitizeFileName(name).ToCharArray();
+        for (int i = chars.Length - 1; i >= 0 && (chars[i] == '.' || chars[i] == ' '); i--)
+            chars[i] = '_';
+        string safe = chars.Length == 0 ? "_" : new string(chars);
+        if (ReservedNames.Contains(safe.Split('.')[0].TrimEnd()))
+            safe = "_" + safe;
+        return safe;
+    }
+
+    /// <summary>Windows の予約名（ファイル名・フォルダ名に使えない名前）。大文字・小文字は区別しない</summary>
+    private static readonly HashSet<string> ReservedNames = new(
+        new[] { "CON", "PRN", "AUX", "NUL" }
+            .Concat(Enumerable.Range(1, 9).Select(i => $"COM{i}"))
+            .Concat(Enumerable.Range(1, 9).Select(i => $"LPT{i}")),
+        StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// 名前順に並べるためのキー。半角数字の並びを20桁にそろえて、数値として比べられるようにする
     /// （例: "入荷2" → "入荷00000000000000000002"、"入荷10" → "入荷00000000000000000010"）
     /// 大文字・小文字を区別しない文字コード順（PowerShell版と同じ並び）

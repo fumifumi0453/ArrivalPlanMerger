@@ -98,12 +98,28 @@ $ErrorActionPreference = 'Stop'
 # CSV の文字コード（Shift_JIS）。Windows PowerShell 5.1 の 'Default' は日本語環境で Shift_JIS
 $CsvEncoding = 'Default'
 
-$LogFolder = Join-Path $PSScriptRoot 'logs'
-[void][IO.Directory]::CreateDirectory($LogFolder)
+# ログフォルダはスクリプトと同じ場所の logs。作れない・書き込めないときは %LOCALAPPDATA%\ArrivalPlanMerger\logs
+# （どちらにも書けなければ画面にだけ出す。二重起動を防ぐロックファイルもこのフォルダに作る）
+$LogFolder = $null
+$logFailures = @()
+$logCandidates = @(Join-Path $PSScriptRoot 'logs')
+if ($env:LOCALAPPDATA) { $logCandidates += [IO.Path]::Combine($env:LOCALAPPDATA, 'ArrivalPlanMerger', 'logs') }
+foreach ($dir in $logCandidates) {
+    try {
+        [void][IO.Directory]::CreateDirectory($dir)
+        # 書き込めるか、使い捨てのファイルを作って確かめる
+        $probe = Join-Path $dir ('.probe_' + [guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($probe, '')
+        [IO.File]::Delete($probe)
+        $LogFolder = $dir
+        break
+    }
+    catch { $logFailures += ('{0} ({1})' -f $dir, $_.Exception.Message) }
+}
 
 # 保存日数より古いログを削除する
 $deletedLogs = @()
-if ($Config.LogRetentionDays -gt 0) {
+if ($LogFolder -and $Config.LogRetentionDays -gt 0) {
     $limit = (Get-Date).Date.AddDays(-$Config.LogRetentionDays)
     foreach ($oldLog in @(Get-ChildItem -LiteralPath $LogFolder -Filter '*.log' -File | Where-Object { $_.LastWriteTime -lt $limit })) {
         try { Remove-Item -LiteralPath $oldLog.FullName -Force; $deletedLogs += $oldLog.Name } catch { }   # 消せないログは次回に回す
@@ -112,8 +128,9 @@ if ($Config.LogRetentionDays -gt 0) {
 
 # その日のログが上限サイズを超えていたら yyyyMMdd_1.log, _2.log … に切り替える
 $logBase = Get-Date -Format 'yyyyMMdd'
-$LogFile = Join-Path $LogFolder "$logBase.log"
-if ($Config.LogMaxSizeKB -gt 0) {
+$LogFile = $null
+if ($LogFolder) { $LogFile = Join-Path $LogFolder "$logBase.log" }
+if ($LogFile -and $Config.LogMaxSizeKB -gt 0) {
     $n = 1
     while ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -ge ($Config.LogMaxSizeKB * 1KB)) {
         $LogFile = Join-Path $LogFolder ("{0}_{1}.log" -f $logBase, $n)
@@ -124,14 +141,41 @@ if ($Config.LogMaxSizeKB -gt 0) {
 function Write-Log([string]$Message) {
     $line = '{0} {1}' -f (Get-Date -Format 'yyyy/MM/dd HH:mm:ss'), $Message
     Write-Host $line
-    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+    if ($script:LogFile) {
+        # ログに書けなくても（ほかのプログラムが一瞬開いていた など）処理は止めない
+        try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 } catch { }
+    }
 }
 
+foreach ($lf in $logFailures) { Write-Log "[警告] ログフォルダに書き込めません: $lf" }
+if (-not $LogFile) { Write-Log '[警告] ログファイルに書き込めないため、画面にだけ出力します。' }
 if ($deletedLogs.Count -gt 0) { Write-Log ('古いログを削除: ' + ($deletedLogs -join ', ')) }
 
+# ファイル名・フォルダ名に使えない文字（\ / : * ? " < > | と制御文字）を _ に置き換える
 function Get-SafeName([string]$Name) {
     foreach ($c in [IO.Path]::GetInvalidFileNameChars()) { $Name = $Name.Replace($c, '_') }
     return $Name
+}
+
+# Windows の予約名（ファイル名・フォルダ名に使えない名前。大文字・小文字は区別しない）
+$ReservedNames = @('CON', 'PRN', 'AUX', 'NUL') + @(1..9 | ForEach-Object { "COM$_"; "LPT$_" })
+
+# ファイル・フォルダを作るときの名前にする。Get-SafeName に加えて、Windows で困る名前も直す
+#   ・末尾の「.」と空白は _ にする（Windows は末尾の「.」と空白を無視するので、"A1." が "A1" と同じフォルダになったり、".." が親フォルダになったりする）
+#   ・予約名（CON・PRN・AUX・NUL・COM1〜9・LPT1〜9。"CON.csv" のような拡張子付きも）は前に _ を付ける
+#   ・空なら "_"
+# 例: "A1." → "A1_"、".." → "__"、"CON" → "_CON"
+# 名前の先頭部分だけを比べるとき（既存フォルダの照合）は、末尾が変わると比べられないので Get-SafeName を使う
+function Get-SafeFileName([string]$Name) {
+    $chars = (Get-SafeName $Name).ToCharArray()
+    for ($i = $chars.Length - 1; $i -ge 0; $i--) {
+        if ($chars[$i] -ne [char]'.' -and $chars[$i] -ne [char]' ') { break }
+        $chars[$i] = [char]'_'
+    }
+    $safe = -join $chars
+    if ($safe.Length -eq 0) { $safe = '_' }
+    if ($ReservedNames -contains $safe.Split('.')[0].TrimEnd()) { $safe = '_' + $safe }
+    return $safe
 }
 
 # ---------------------------------------------------------------------
@@ -143,10 +187,19 @@ function Release-Com($o) {
     if ($o) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) }
 }
 
+# CSV の区切り文字（Excel の設定の「リストの区切り文字」。日本語環境では ,）
+$script:CsvDelimiter = ','
+
 function Start-Excel {
     $script:Excel = New-Object -ComObject Excel.Application
     $script:Excel.Visible = $false
     $script:Excel.DisplayAlerts = $false
+    # CSV をこの PC の設定で保存する（Convert-ExcelToCsv）ので、読むときの区切り文字も合わせる（5 = xlListSeparator）
+    try {
+        $sep = [string]$script:Excel.International(5)
+        if ($sep.Length -eq 1) { $script:CsvDelimiter = $sep }
+    }
+    catch { }
 }
 
 function Stop-Excel {
@@ -160,7 +213,10 @@ function Stop-Excel {
 
 # ---------------------------------------------------------------------
 # ① Excel → CSV（Excel 本体で「名前を付けて保存」する）
+#    保存した CSV の文字コード（Import-Csv の -Encoding に渡す名前）を $script:TempCsvEncoding に入れる
 # ---------------------------------------------------------------------
+$script:TempCsvEncoding = 'UTF8'
+$script:CsvUtf8Unsupported = $false
 function Convert-ExcelToCsv([string]$ExcelPath, [string]$CsvPath) {
     $wb = $null; $ws = $null
     try {
@@ -195,8 +251,35 @@ function Convert-ExcelToCsv([string]$ExcelPath, [string]$CsvPath) {
         }
         Release-Com $ur
 
-        # 6 = xlCSV（日本語環境では Shift_JIS、表示されている書式のまま出力される）
-        $wb.SaveAs($CsvPath, 6)
+        # CSV は画面に表示されている文字のまま保存されるので、列幅が狭くて「####」と表示されている日付などは「####」のまま保存されてしまう。
+        # 非表示の列も表示し、列幅を内容に合わせてから保存する（メモリ上だけ。元のファイルは変わらない）
+        try {
+            $cols = $ws.UsedRange.EntireColumn
+            $cols.Hidden = $false
+            [void]$cols.AutoFit()
+            Release-Com $cols
+        }
+        catch { }   # シートが保護されているなどで変えられなくても続ける
+
+        # 62 = xlCSVUTF8（UTF-8 の CSV。表示されている書式のまま出力される）
+        # 6 = xlCSV だと日本語環境では Shift_JIS になり、Shift_JIS で表せない文字（「𠮷」など）が「?」に化けて入荷予定ファイルに入ってしまう。
+        # CSV UTF-8 で保存できない古い Excel（2013 以前など）のときだけ、xlCSV で保存する
+        # SaveAs の12番目の引数 Local を $true にして、日付などをこの PC の Excel の画面と同じ形式で保存する。
+        # 省略すると英語（米国）の形式で保存され、「短い日付形式」の日付が 2026/12/4 ではなく 12/4/2026 になる
+        $m = [Type]::Missing
+        if (-not $script:CsvUtf8Unsupported) {
+            try {
+                $wb.SaveAs($CsvPath, 62, $m, $m, $m, $m, $m, $m, $m, $m, $m, $true)
+                $script:TempCsvEncoding = 'UTF8'
+                return
+            }
+            catch {
+                $script:CsvUtf8Unsupported = $true
+                Write-Log '  [警告] この Excel は CSV UTF-8 で保存できないため、Shift_JIS の CSV で読み込みます（Shift_JIS で表せない文字は「?」になります）。'
+            }
+        }
+        $wb.SaveAs($CsvPath, 6, $m, $m, $m, $m, $m, $m, $m, $m, $m, $true)
+        $script:TempCsvEncoding = $CsvEncoding
     }
     finally {
         if ($wb) { $wb.Close($false) }
@@ -429,6 +512,31 @@ function Save-PlanXlsx([string]$Path, [string[]]$Cols, $Rows, [string]$StatusCol
 # CSV の書き込み（一時ファイル経由で置き換えるので途中で落ちても元が壊れない）
 # ---------------------------------------------------------------------
 function Save-Csv($Rows, [string[]]$Columns, [string]$Path) {
+    # Shift_JIS で表せない文字（「𠮷」など）は「?」になる。分割CSV は記録用で、入荷予定ファイルには元の文字のまま入るので、
+    # エラーにはせず警告を出す
+    $strict = [Text.Encoding]::GetEncoding([Text.Encoding]::Default.CodePage,
+        [Text.EncoderFallback]::ExceptionFallback, [Text.DecoderFallback]::ExceptionFallback)
+    $bad = $null
+    foreach ($r in @($Rows)) {
+        foreach ($c in $Columns) {
+            $v = [string]$r.$c
+            try { [void]$strict.GetByteCount($v) }
+            catch {
+                $e = $_.Exception
+                while ($null -ne $e.InnerException) { $e = $e.InnerException }
+                if ($e -is [Text.EncoderFallbackException]) {
+                    if ($e.CharUnknownHigh -ne [char]0) { $bad = [string]$e.CharUnknownHigh + [string]$e.CharUnknownLow } else { $bad = [string]$e.CharUnknown }
+                    break
+                }
+                throw
+            }
+        }
+        if ($null -ne $bad) { break }
+    }
+    if ($null -ne $bad) {
+        Write-Log "  [警告] 文字「$bad」などは Shift_JIS で表せないため、分割CSV では「?」になります（入荷予定ファイルには正しく入ります）: $([IO.Path]::GetFileName($Path))"
+    }
+
     $tmp = "$Path.tmp"
     if (@($Rows).Count -eq 0) {
         # 行が無いときも見出しだけは書く
@@ -604,7 +712,8 @@ function Get-RowKey($Row, [string[]]$KeyCols) {
 # ---------------------------------------------------------------------
 # $Run: この実行の中で、この入荷予定ファイルに追加・上書きした行のキー（@{ Added = HashSet; Updated = HashSet }）
 #       同じオーダーが複数のExcelに載っていても、先に取り込んだ行を完納にしないために使う
-function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
+# $Order: オーダー番号（入荷予定ファイルに別のオーダーの行が無いか確かめるのに使う）
+function Merge-Plan([string]$PlanPath, [string]$Order, $NewRows, $Run) {
     $csvPath = [IO.Path]::ChangeExtension($PlanPath, '.csv')
     $planRows = New-Object System.Collections.ArrayList
 
@@ -630,6 +739,19 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
 
     # 空のファイルなら新しいファイルの列で作る
     if ($planCols.Count -eq 0) { $planCols = @($Config.OutputColumns) }
+
+    # 別のオーダーの行が入っていないか確かめる
+    # オーダー番号のフォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
+    # そのまま進むと、2つのオーダーの行が1つの入荷予定ファイルに混ざり、一方が来なかった回に「完納」になってしまう
+    $orderCol = $Config.OrderNoColumn
+    if ($planCols -contains $orderCol) {
+        foreach ($r in $planRows) {
+            $v = ([string]$r.$orderCol).Trim()
+            if ($v -ne '' -and $v -ne $Order) {   # 大文字・小文字は区別しない（オーダー番号の分け方と同じ）
+                throw "入荷予定ファイルに別のオーダー番号「$v」の行があります（今回のオーダー番号は「$Order」）。フォルダ名にすると同じ名前になるオーダー番号がないか確認してください: $PlanPath"
+            }
+        }
+    }
 
     # 最終更新日の列が無ければ最後の列に追加する
     $lastCol = $Config.LastUpdatedColumn
@@ -693,9 +815,25 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
 
     $now = Get-Date -Format $Config.LastUpdatedFormat
     $added = 0; $updated = 0; $skippedEmptyKey = 0
+    # 今回の分割した表で先に出てきた行（キー → 行の内容）。同じキーで内容が違う行を見つけて警告するため
+    $seen = @{}
+    $conflicts = 0; $firstConflict = $null
     foreach ($n in $NewRows) {
         if (& $isKeyEmpty $n) { $skippedEmptyKey++; continue }
         $key = Get-RowKey $n $keyCols
+
+        # 同じキーの行が受信ファイルに複数あると、後の行で上書きされて先の行は残らない（分納の行など）。
+        # 内容が違うときは気づけるよう、警告を出す（全く同じ行が重なっているだけなら何もしない）
+        $content = ($copyCols | ForEach-Object { [string]$n.$_ }) -join [char]0x1F
+        if ($seen.ContainsKey($key)) {
+            if ($seen[$key] -cne $content) {
+                $conflicts++
+                if ($null -eq $firstConflict) {
+                    $firstConflict = ($keyCols | ForEach-Object { '{0}={1}' -f $_, ([string]$n.$_).Trim() }) -join '・'
+                }
+            }
+        }
+        else { $seen[$key] = $content }
 
         if ($index.ContainsKey($key)) {
             # 内容が同じでも上書きし、最終更新日を更新する（新しいファイルに無い列は元の値を残す）
@@ -725,6 +863,10 @@ function Merge-Plan([string]$PlanPath, $NewRows, $Run) {
     if ($skippedEmptyKey -gt 0) {
         Write-Log "  [警告] キー列（$($keyCols -join '・')）が空の行は取り込みません: $skippedEmptyKey 行"
     }
+    if ($conflicts -gt 0) {
+        Write-Log (("  [警告] 受信ファイルに、キー列が同じで内容が違う行があります（{0} 行。例: {1}）。" -f $conflicts, $firstConflict) +
+            '後の行の内容で上書きしたので、先の行は入荷予定ファイルに残りません。分納などで同じキーの行がある場合は、KeyColumns に列を追加してください。')
+    }
 
     # 状態の列（この実行の中で先に取り込んだ別のExcelの分も含めて判定する）
     #   追加した行       → 「新規」
@@ -753,7 +895,7 @@ function Invoke-OneExcel([string]$ExcelPath) {
     $tmpCsv = Join-Path $env:TEMP ('arrival_' + [guid]::NewGuid().ToString('N') + '.csv')
     try {
         Convert-ExcelToCsv $ExcelPath $tmpCsv
-        $rows = @(Import-Csv -LiteralPath $tmpCsv -Encoding $CsvEncoding)
+        $rows = @(Import-Csv -LiteralPath $tmpCsv -Encoding $script:TempCsvEncoding -Delimiter $script:CsvDelimiter)
     }
     finally {
         if (Test-Path -LiteralPath $tmpCsv) { Remove-Item -LiteralPath $tmpCsv -Force }
@@ -807,7 +949,7 @@ function Invoke-OneExcel([string]$ExcelPath) {
         # ② 必要な列だけに加工する
         $part = @($g.Group | Select-Object -Property $Config.OutputColumns)
 
-        $splitName = "{0}_{1}.csv" -f (Get-SafeName $order), $timestamp
+        $splitName = Get-SafeFileName ("{0}_{1}.csv" -f (Get-SafeName $order), $timestamp)
         $splitPath = Get-UniquePath (Join-Path $folder $splitName)
         Save-Csv $part $Config.OutputColumns $splitPath
         try {
@@ -827,7 +969,7 @@ function Invoke-OneExcel([string]$ExcelPath) {
                     Updated = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
                 }
             }
-            $result = Merge-Plan $planPath $part $script:RunStates[$planPath]
+            $result = Merge-Plan $planPath $order $part $script:RunStates[$planPath]
             Write-Log ("  オーダー {0}: 追加 {1} 行 / 上書き {2} 行" -f $order, $result[0], $result[1])
 
             # ⑦ マージに使った新しいファイルをオールドフォルダに移動する
@@ -855,8 +997,36 @@ function Invoke-OneExcel([string]$ExcelPath) {
 #  ・「オーダー番号：オーダー名」のフォルダがあればそれを使う
 #  ・オーダー名が違うフォルダや、以前の形式（「番号」だけ、「番号__名前」、「[番号]名前」）のフォルダがあれば、名前を付け直して使う
 # ---------------------------------------------------------------------
+# 形式（OrderFolderNameFormat）にオーダー番号・オーダー名を入れたフォルダ名
+# 前後の空白を除き、フォルダ名に使えない文字・名前を直す
+function Get-OrderFolderName([string]$Order, [string]$Name) {
+    return Get-SafeFileName ($Config.OrderFolderNameFormat.Replace('{order}', $Order).Replace('{name}', $Name).Trim())
+}
+
+# フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「A1_2：」）。形式に {name} が無ければフォルダ名全体
+# 区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない
+function Get-OrderPrefix([string]$Order) {
+    $fmt = $Config.OrderFolderNameFormat
+    $nameAt = $fmt.IndexOf('{name}')
+    $desiredName = Get-OrderFolderName $Order ''
+    $orderPrefix = if ($nameAt -ge 0) { Get-SafeName ($fmt.Substring(0, $nameAt).Replace('{order}', $Order)) } else { $desiredName }
+    if ($orderPrefix.Length -eq 0) { $orderPrefix = $desiredName }   # 形式が {name} で始まるとき、全フォルダに一致しないように
+    return $orderPrefix
+}
+
 function Get-OrderFolder([string]$Order, [string]$Name) {
-    $desiredName = (Get-SafeName ($Config.OrderFolderNameFormat.Replace('{order}', $Order).Replace('{name}', $Name))).Trim()
+    $desiredName = Get-OrderFolderName $Order $Name
+
+    # 別のオーダー番号が同じフォルダにならないか確かめる
+    # （フォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
+    #   そのまま進むと、先のオーダーのフォルダの名前を付け直して、2つのオーダーの行を1つの入荷予定ファイルに混ぜてしまう）
+    # 前回までの実行で作ったフォルダとの重なりは、マージのときに入荷予定ファイルのオーダー番号で確かめる（Merge-Plan）
+    $prefix = Get-OrderPrefix $Order
+    foreach ($other in @($script:OrderFolders.Keys)) {
+        if ($other -ne $Order -and (Get-OrderPrefix $other) -eq $prefix) {
+            throw "オーダー番号「$other」と「$Order」は、フォルダ名にすると同じ「$prefix」になるため、別のフォルダに分けられません。オーダー番号を確認してください。"
+        }
+    }
 
     # 同じ実行の中で既に使ったフォルダがあれば、そのまま使う
     # （受信ファイルごとにオーダー名が違っても、実行の途中でフォルダ名を変えない。変えると先に取り込んだ行が「完納」になる）
@@ -875,16 +1045,12 @@ function Get-OrderFolder([string]$Order, [string]$Name) {
 
 function Find-OrderFolder([string]$Order, [string]$DesiredName) {
     $orderPart = Get-SafeName $Order
-    $fmt = $Config.OrderFolderNameFormat
     $desiredName = $DesiredName
     $desired = Join-Path $Config.OrderRootFolder $desiredName
     if ([IO.Directory]::Exists($desired)) { return $desired }
 
     # フォルダ名のうち、オーダー番号で決まる先頭部分（既定の形式なら「A1_2：」）
-    # 区切りの「：」まで含めて比べるので、「A1：」と「A1_2：」を取り違えることはない
-    $nameAt = $fmt.IndexOf('{name}')
-    $orderPrefix = if ($nameAt -ge 0) { Get-SafeName ($fmt.Substring(0, $nameAt).Replace('{order}', $Order)) } else { $desiredName }
-    if ($orderPrefix.Length -eq 0) { $orderPrefix = $desiredName }   # 形式が {name} で始まるとき、全フォルダに一致しないように
+    $orderPrefix = Get-OrderPrefix $Order
 
     # 完納の印を外したフォルダ名
     $prefix = $Config.CompletedFolderPrefix
@@ -1066,6 +1232,10 @@ if ($configErrors.Count -gt 0) {
 # 同時に2つ動くと、同じ入荷予定ファイルを同時に書き換えて壊すおそれがあるので、ロックを取る
 # （ロックファイルは開いている間だけ有効。プロセスが落ちても OS が解放する）
 # ---------------------------------------------------------------------
+if (-not $LogFolder) {
+    Write-Log '[致命的エラー] ログフォルダに書き込めないため、二重起動を防ぐロックファイルを作れません。'
+    exit 2
+}
 try {
     $script:RunLock = [IO.File]::Open((Join-Path $LogFolder 'ArrivalPlanMerger.lock'),
         [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -1082,90 +1252,103 @@ catch {
 # 数字は数値として比べる（入荷2.xlsx → 入荷10.xlsx の順。エクスプローラーの「名前」順に近い並び）
 # 半角数字の並びを20桁にそろえたキーを、大文字・小文字を区別しない文字コード順で並べる（C#版と同じ並び）
 function Get-NaturalSortKey([string]$Name) { [regex]::Replace($Name, '[0-9]+', { param($m) $m.Value.PadLeft(20, '0') }) }
-$fileList = New-Object 'System.Collections.Generic.List[object]'
-foreach ($fi in @(Get-ChildItem -LiteralPath $Config.InputFolder -Filter '*.xlsx' -File |
-                  Where-Object { -not $_.Name.StartsWith('~$') })) {   # Excel のロックファイルを除外
-    $fileList.Add($fi)
-}
-$fileList.Sort([Comparison[object]] {
-    param($a, $b)
-    [StringComparer]::OrdinalIgnoreCase.Compare((Get-NaturalSortKey $a.Name), (Get-NaturalSortKey $b.Name))
-})
-$files = @($fileList)
-
-if ($files.Count -eq 0) {
-    Write-Log '処理対象の Excel がありません。'
-    exit 0
-}
-Write-Log ('読み込む順番: ' + (($files | ForEach-Object { $_.Name }) -join ' → '))
-
+# 想定外のエラー（受信フォルダが無い、Excel を起動できない など）も、ログに残して終了コード 2 で終わる
+# （捕まえないと、画面にだけ赤い文字で出てログに残らず、終了コードも 1 になって「一部失敗」と区別できない）
+$fatal = $false
+$files = @()
 $errors = 0
 $completeErrors = 0
-# 今回分割ファイルを作ったオーダー別フォルダ
-$script:ProcessedFolders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-# 入荷予定ファイルごとの、今回の実行で追加・上書きした行
-$script:RunStates = @{}
-# オーダー番号 → 今回の実行で使ったオーダー別フォルダ（実行の途中でフォルダ名を変えないため）
-$script:OrderFolders = @{}
-Start-Excel
 try {
-foreach ($f in $files) {
-    # この受信ファイルで行った変更（途中でエラーになったら元に戻す）
-    $script:Changes = @{
-        Plans   = @{}   # 入荷予定ファイル → 変更前の中身（無かったときは $null）
-        Snaps   = @{}   # 入荷予定ファイル → 処理前の実行中の状態（無かったときは $null）
-        Folders = New-Object System.Collections.Generic.List[string]   # 今回分割ファイルを作ったフォルダに加えたもの
-        Moved   = New-Object System.Collections.Generic.List[string]   # old フォルダへ移動した分割CSV
-        Backups = New-Object System.Collections.Generic.List[string]   # 作ったバックアップ（元に戻すときは消す）
-        CreatedFolders = New-Object System.Collections.Generic.List[string]   # 新しく作ったオーダー別フォルダ
+    $fileList = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($fi in @(Get-ChildItem -LiteralPath $Config.InputFolder -Filter '*.xlsx' -File |
+                      Where-Object { -not $_.Name.StartsWith('~$') })) {   # Excel のロックファイルを除外
+        $fileList.Add($fi)
     }
-    try {
-        Invoke-OneExcel $f.FullName
+    $fileList.Sort([Comparison[object]] {
+        param($a, $b)
+        [StringComparer]::OrdinalIgnoreCase.Compare((Get-NaturalSortKey $a.Name), (Get-NaturalSortKey $b.Name))
+    })
+    $files = @($fileList)
 
-        # 処理済フォルダへ移動する（ファイル名に [ ] があってもよいよう -LiteralPath / .NET を使う）
-        [void][IO.Directory]::CreateDirectory($Config.ProcessedFolder)
-        $dest = Join-Path $Config.ProcessedFolder ('{0}_{1}{2}' -f $f.BaseName, (Get-Date -Format 'yyyyMMdd_HHmmss'), $f.Extension)
-        Move-Item -LiteralPath $f.FullName -Destination (Get-UniquePath $dest)
-
-        # 成功したので、バックアップの古い世代を整理する
-        Remove-OldBackups $script:Changes.Backups
+    if ($files.Count -eq 0) {
+        Write-Log '処理対象の Excel がありません。'
     }
-    catch {
-        $errors++
-        Write-Log "[エラー] $($f.Name): $($_.Exception.Message)"
-        # このファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
-        # 途中までマージしていると、そのとき今回追加した行が「上書き」と判定されて「新規」が消えるので、元に戻す
-        $ch = $script:Changes
-        if ($ch.Plans.Count -gt 0 -or $ch.Folders.Count -gt 0 -or $ch.Moved.Count -gt 0 -or
-            $ch.Backups.Count -gt 0 -or $ch.CreatedFolders.Count -gt 0) {
-            if (-not (Undo-FileChanges)) {
-                Write-Log "[警告] $($f.Name) の変更を一部元に戻せませんでした。次の実行で取り込み直すと、上のオーダーで今回追加した行の「新規」が消えることがあります。"
+    else {
+        Write-Log ('読み込む順番: ' + (($files | ForEach-Object { $_.Name }) -join ' → '))
+
+        # 今回分割ファイルを作ったオーダー別フォルダ
+        $script:ProcessedFolders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        # 入荷予定ファイルごとの、今回の実行で追加・上書きした行
+        $script:RunStates = @{}
+        # オーダー番号 → 今回の実行で使ったオーダー別フォルダ（実行の途中でフォルダ名を変えないため）
+        $script:OrderFolders = @{}
+        Start-Excel
+        foreach ($f in $files) {
+            # この受信ファイルで行った変更（途中でエラーになったら元に戻す）
+            $script:Changes = @{
+                Plans   = @{}   # 入荷予定ファイル → 変更前の中身（無かったときは $null）
+                Snaps   = @{}   # 入荷予定ファイル → 処理前の実行中の状態（無かったときは $null）
+                Folders = New-Object System.Collections.Generic.List[string]   # 今回分割ファイルを作ったフォルダに加えたもの
+                Moved   = New-Object System.Collections.Generic.List[string]   # old フォルダへ移動した分割CSV
+                Backups = New-Object System.Collections.Generic.List[string]   # 作ったバックアップ（元に戻すときは消す）
+                CreatedFolders = New-Object System.Collections.Generic.List[string]   # 新しく作ったオーダー別フォルダ
+            }
+            try {
+                Invoke-OneExcel $f.FullName
+
+                # 処理済フォルダへ移動する（ファイル名に [ ] があってもよいよう -LiteralPath / .NET を使う）
+                [void][IO.Directory]::CreateDirectory($Config.ProcessedFolder)
+                $dest = Join-Path $Config.ProcessedFolder ('{0}_{1}{2}' -f $f.BaseName, (Get-Date -Format 'yyyyMMdd_HHmmss'), $f.Extension)
+                Move-Item -LiteralPath $f.FullName -Destination (Get-UniquePath $dest)
+
+                # 成功したので、バックアップの古い世代を整理する
+                Remove-OldBackups $script:Changes.Backups
+            }
+            catch {
+                $errors++
+                Write-Log "[エラー] $($f.Name): $($_.Exception.Message)"
+                # このファイルは処理済フォルダへ移動しないので、次の実行で取り込み直す。
+                # 途中までマージしていると、そのとき今回追加した行が「上書き」と判定されて「新規」が消えるので、元に戻す
+                $ch = $script:Changes
+                if ($ch.Plans.Count -gt 0 -or $ch.Folders.Count -gt 0 -or $ch.Moved.Count -gt 0 -or
+                    $ch.Backups.Count -gt 0 -or $ch.CreatedFolders.Count -gt 0) {
+                    if (-not (Undo-FileChanges)) {
+                        Write-Log "[警告] $($f.Name) の変更を一部元に戻せませんでした。次の実行で取り込み直すと、上のオーダーで今回追加した行の「新規」が消えることがあります。"
+                    }
+                }
+            }
+        }
+
+        # ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に完納の印を付ける
+        #    次のときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない
+        #    ・エラーがあった
+        #    ・分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など）
+        if ($Config.CompleteMissingOrders) {
+            if ($errors -gt 0) {
+                Write-Log '[警告] エラーがあったため、分割ファイルが無かったオーダーの完納処理は行いません。'
+            }
+            elseif ($script:ProcessedFolders.Count -eq 0) {
+                Write-Log '[警告] 分割ファイルが1件も作られなかったため、完納処理は行いません。受信ファイルの中身と抽出条件を確認してください。'
+            }
+            else {
+                $completeErrors = Complete-MissingOrders
             }
         }
     }
 }
-
-# ⑧ 分割ファイルが作られなかったオーダーは、フォルダ名の前に完納の印を付ける
-#    次のときは、本当は来ているオーダーを完納にしてしまうおそれがあるので行わない
-#    ・エラーがあった
-#    ・分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など）
-if ($Config.CompleteMissingOrders) {
-    if ($errors -gt 0) {
-        Write-Log '[警告] エラーがあったため、分割ファイルが無かったオーダーの完納処理は行いません。'
-    }
-    elseif ($script:ProcessedFolders.Count -eq 0) {
-        Write-Log '[警告] 分割ファイルが1件も作られなかったため、完納処理は行いません。受信ファイルの中身と抽出条件を確認してください。'
-    }
-    else {
-        $completeErrors = Complete-MissingOrders
-    }
-}
+catch {
+    Write-Log "[致命的エラー] $($_.Exception.Message)"
+    Write-Log "  $($_.InvocationInfo.PositionMessage)"
+    $fatal = $true
 }
 finally {
-    Stop-Excel
+    # ロックと Excel は、どの終わり方でも必ず閉じる
+    try { Stop-Excel } catch { }
     $script:RunLock.Dispose()
 }
 
+if ($fatal) { exit 2 }
+if ($files.Count -eq 0) { exit 0 }
 $summary = "完了: {0} 件成功 / {1} 件失敗" -f ($files.Count - $errors), $errors
 if ($completeErrors -gt 0) { $summary += " / 完納処理の失敗 $completeErrors 件" }
 Write-Log $summary

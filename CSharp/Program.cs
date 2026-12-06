@@ -131,14 +131,17 @@ internal static class Program
     /// <para>logs\ArrivalPlanMerger.lock を FileShare.None（ほかのプロセスは開けない）で開いておき、
     /// 開いている間をロック中とする。ファイルがあるかどうかではなく「開いているか」で判定するので、
     /// プロセスが異常終了しても OS がファイルを閉じてロックが外れる（ロックファイルを手で消す必要はない）。</para>
-    /// <para>logs フォルダは、この前に Logger.Open で作られている。</para>
+    /// <para>logs フォルダは、この前に Logger.Open で作られている（exe の場所に作れなければ %LOCALAPPDATA% の方）。</para>
     /// </remarks>
     /// <returns>ロックしたファイル（終了するまで閉じない）。別の実行がロック中なら null</returns>
+    /// <exception cref="InvalidOperationException">ログフォルダが無く、ロックファイルを作れないとき</exception>
     private static FileStream? TryLockRun()
     {
+        string dir = Logger.LogDirectory
+            ?? throw new InvalidOperationException("ログフォルダに書き込めないため、二重起動を防ぐロックファイルを作れません。");
         try
         {
-            return new FileStream(Path.Combine(AppContext.BaseDirectory, "logs", "ArrivalPlanMerger.lock"),
+            return new FileStream(Path.Combine(dir, "ArrivalPlanMerger.lock"),
                 FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         }
         catch (IOException)
@@ -297,9 +300,9 @@ internal static class Program
 
         // 分割CSV のファイル名（既定なら「{order}_{timestamp}.csv」）。
         // オーダー番号にファイル名に使えない文字があれば _ に置き換え、同じ名前のファイルがあれば _2, _3 … を付ける
-        string splitName = s.SplitFileNameFormat
+        string splitName = FileUtil.SafeFileName(s.SplitFileNameFormat
             .Replace("{order}", FileUtil.SanitizeFileName(order))
-            .Replace("{timestamp}", timestamp);
+            .Replace("{timestamp}", timestamp));
         string splitPath = FileUtil.UniquePath(Path.Combine(folder, splitName));
         CsvFile.Write(splitPath, part, enc);
         try
@@ -320,7 +323,7 @@ internal static class Program
             // この入荷予定ファイルについて、この実行で追加・上書きした行の記録（無ければ作る）
             if (!ctx.RunStates.TryGetValue(planPath, out var run))
                 ctx.RunStates[planPath] = run = new PlanRunState();
-            var (added, updated) = PlanMerger.Merge(planPath, part, s, enc, run, changes);
+            var (added, updated) = PlanMerger.Merge(planPath, order, part, s, enc, run, changes);
             Log($"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
 
             // ⑦ マージに使った新しいファイルをオールドフォルダに移動する

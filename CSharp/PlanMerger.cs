@@ -35,14 +35,15 @@ internal static class PlanMerger
     /// </list>
     /// </remarks>
     /// <param name="planPath">入荷予定ファイル（.xlsx）のパス</param>
+    /// <param name="order">オーダー番号（入荷予定ファイルに別のオーダーの行が無いか確かめるのに使う）</param>
     /// <param name="incoming">このオーダーの分割した表（列は OutputColumns）</param>
     /// <param name="s">設定</param>
     /// <param name="enc">以前の CSV 版の入荷予定ファイルを読むときの文字コード</param>
     /// <param name="run">この入荷予定ファイルについて、この実行で追加・上書きした行の記録（ここで書き足す）</param>
     /// <param name="changes">この受信ファイルで行った変更の記録（作ったバックアップを書き足す）</param>
     /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える）</returns>
-    /// <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いときなど</exception>
-    internal static (int added, int updated) Merge(string planPath, Table incoming, Settings s, Encoding enc,
+    /// <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いとき、別のオーダーの行があるときなど</exception>
+    internal static (int added, int updated) Merge(string planPath, string order, Table incoming, Settings s, Encoding enc,
                                                           PlanRunState run, FileChanges changes)
     {
         // 1. 入荷予定ファイルを読む
@@ -73,6 +74,21 @@ internal static class PlanMerger
         // 空のファイルなら新しいファイルの列で作る
         if (plan.Header.Count == 0)
             plan.Header.AddRange(incoming.Header);
+
+        // 別のオーダーの行が入っていないか確かめる
+        // オーダー番号のフォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
+        // そのまま進むと、2つのオーダーの行が1つの入荷予定ファイルに混ざり、一方が来なかった回に「完納」になってしまう
+        int planOrderIdx = plan.IndexOf(s.OrderNoColumn);
+        if (planOrderIdx >= 0)
+        {
+            string? other = plan.Rows
+                .Select(r => planOrderIdx < r.Count ? r[planOrderIdx].Trim() : "")
+                .FirstOrDefault(v => v.Length > 0 && !string.Equals(v, order, StringComparison.OrdinalIgnoreCase));
+            if (other != null)
+                throw new InvalidOperationException(
+                    $"入荷予定ファイルに別のオーダー番号「{other}」の行があります（今回のオーダー番号は「{order}」）。"
+                    + $"フォルダ名にすると同じ名前になるオーダー番号がないか確認してください: {planPath}");
+        }
 
         // 2. 状態の列（今回更新しなかった行に「完納」を入れる）が無ければ先頭の列に追加する
         //    既にあれば、その位置のまま使う（ユーザーが列を動かしていても、列名で探す）
@@ -161,12 +177,28 @@ internal static class PlanMerger
         //    最終更新日は、このマージで追加・上書きした行すべてに同じ日時を入れる
         string now = DateTime.Now.ToString(s.LastUpdatedFormat);
         int added = 0, updated = 0, skippedEmptyKey = 0;
+        // 今回の分割した表で先に出てきた行（キー → 行の内容）。同じキーで内容が違う行を見つけて警告するため
+        var seen = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        int conflicts = 0;
+        string? firstConflict = null;
         foreach (var inRow in incoming.Rows)
         {
             // 分割した表の行を、入荷予定ファイルの列の並びに並べ替える（入荷予定ファイルにしか無い列は空）
             var row = map.Select(m => m >= 0 ? inRow[m] : "").ToList();
             if (IsKeyEmpty(row)) { skippedEmptyKey++; continue; }
             string key = KeyOf(row);
+
+            // 同じキーの行が受信ファイルに複数あると、後の行で上書きされて先の行は残らない（分納の行など）。
+            // 内容が違うときは気づけるよう、警告を出す（全く同じ行が重なっているだけなら何もしない）
+            if (seen.TryGetValue(key, out var prev))
+            {
+                if (!prev.SequenceEqual(row))
+                {
+                    conflicts++;
+                    firstConflict ??= string.Join("・", keyIdx.Select(i => $"{plan.Header[i]}={row[i].Trim()}"));
+                }
+            }
+            else seen[key] = new List<string>(row);
 
             if (index.TryGetValue(key, out var targets))
             {
@@ -198,6 +230,10 @@ internal static class PlanMerger
         }
         if (skippedEmptyKey > 0)
             Log($"[警告] キー列（{string.Join("・", keyCols)}）が空の行は取り込みません: {skippedEmptyKey} 行");
+        if (conflicts > 0)
+            Log($"[警告] 受信ファイルに、キー列が同じで内容が違う行があります（{conflicts} 行。例: {firstConflict}）。"
+                + "後の行の内容で上書きしたので、先の行は入荷予定ファイルに残りません。"
+                + "分納などで同じキーの行がある場合は、KeyColumns に列を追加してください。");
 
         // 4. 状態の列（この実行の中で先に取り込んだ別のExcelの分も含めて判定する）
         //   追加した行       → 「新規」

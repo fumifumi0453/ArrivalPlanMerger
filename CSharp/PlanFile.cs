@@ -47,14 +47,14 @@ internal static class PlanFile
 
         // 見出しは前後の空白を除く（列名で探すときに、空白の違いで見つからなくならないように）
         for (int c = 1; c <= lastCol; c++)
-            table.Header.Add(ws.Cell(1, c).GetFormattedString().Trim());
+            table.Header.Add(InputExcel.CellText(ws.Cell(1, c)).Trim());
 
-        // データ。値は画面に見えている表示形式のままの文字列で読む
+        // データ。値は画面に見えている表示形式のままの文字列で読む（手で入力した日付なども、日本語版 Excel の見え方にする）
         for (int r = 2; r <= lastRow; r++)
         {
             var row = new List<string>(lastCol);
             for (int c = 1; c <= lastCol; c++)
-                row.Add(ws.Cell(r, c).GetFormattedString());
+                row.Add(InputExcel.CellText(ws.Cell(r, c)));
             if (row.All(string.IsNullOrWhiteSpace)) { table.BlankSheetRows.Add(r); continue; }
             table.Rows.Add(row);
         }

@@ -6,6 +6,10 @@ namespace ArrivalPlanMerger;
 /// ログ。画面（コンソール）と、exe と同じフォルダの logs\yyyyMMdd.log の両方に書く。
 /// </summary>
 /// <remarks>
+/// exe の場所に logs フォルダを作れない・書き込めないとき（Program Files に置いた場合など）は、
+/// %LOCALAPPDATA%\ArrivalPlanMerger\logs に書く。どちらにも書けなければ画面にだけ出す。
+/// </remarks>
+/// <remarks>
 /// <para>ほかのクラスからは <c>using static ArrivalPlanMerger.Logger;</c> を書いて、<c>Log("…")</c> だけで呼べるようにしている。</para>
 /// <para>ログの保存日数・上限サイズは設定から読むので、設定を読む前はファイルを開けない。
 /// そのため <see cref="Open"/> より前に出したメッセージはためておき、開いたときにまとめて書く。</para>
@@ -18,6 +22,12 @@ internal static class Logger
 
     // ログを開く前に出したメッセージ（開いたときにまとめて書く）
     private static readonly List<string> _pendingLog = new();
+
+    /// <summary>
+    /// ログを書いているフォルダ。<see cref="Open"/> で決まる。どこにも書けなかったときは null。
+    /// 二重起動を防ぐロックファイルも、このフォルダに作る。
+    /// </summary>
+    internal static string? LogDirectory { get; private set; }
 
     /// <summary>
     /// ログを1行出す。先頭に日時（yyyy/MM/dd HH:mm:ss）を付ける。
@@ -48,8 +58,33 @@ internal static class Logger
     /// <param name="maxSizeKB">1ファイルの上限サイズ（KB）。0 以下なら上限なし</param>
     internal static void Open(int retentionDays, int maxSizeKB)
     {
-        // logs フォルダは exe と同じ場所（カレントフォルダではない。どこから実行しても同じ場所にログが残るように）
-        string dir = Path.Combine(AppContext.BaseDirectory, "logs");
+        // logs フォルダは exe と同じ場所（カレントフォルダではない。どこから実行しても同じ場所にログが残るように）。
+        // 書けなければ %LOCALAPPDATA%\ArrivalPlanMerger\logs
+        var failures = new List<string>();
+        foreach (var dir in new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "logs"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ArrivalPlanMerger", "logs"),
+        })
+        {
+            try
+            {
+                OpenIn(dir, retentionDays, maxSizeKB);
+                LogDirectory = dir;
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                failures.Add($"{dir} ({ex.Message})");
+            }
+        }
+        foreach (var f in failures) Log($"[警告] ログフォルダに書き込めません: {f}");
+        if (_log == null) Log("[警告] ログファイルに書き込めないため、画面にだけ出力します。");
+    }
+
+    /// <summary>指定したフォルダでログファイルを開く（<see cref="Open"/> の本体）。開けなければ例外</summary>
+    private static void OpenIn(string dir, int retentionDays, int maxSizeKB)
+    {
         Directory.CreateDirectory(dir);
 
         // 古いログを削除する（削除したファイル名は、ログを開いた後に書く）

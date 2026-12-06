@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using static ArrivalPlanMerger.Logger;
 
 namespace ArrivalPlanMerger;
@@ -17,7 +18,8 @@ namespace ArrivalPlanMerger;
 ///   <item>受信ファイルに無い列（手で追加した列など）は、上書きしても元の値を残す</item>
 /// </list>
 /// <para>行の照合は「キー列」（設定の KeyColumns。既定はオーダー番号と品番）の値で行う。
-/// 大文字・小文字と、値の前後の空白は区別しない。</para>
+/// 大文字・小文字と、値の前後の空白は区別しない。
+/// 以前の版が書いた米国形式の日付（12/4/2026）と今の形式（2026/12/4）も、同じ値として照合する（<see cref="KeyValue"/>）。</para>
 /// </remarks>
 internal static class PlanMerger
 {
@@ -78,17 +80,11 @@ internal static class PlanMerger
         // 別のオーダーの行が入っていないか確かめる
         // オーダー番号のフォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
         // そのまま進むと、2つのオーダーの行が1つの入荷予定ファイルに混ざり、一方が来なかった回に「完納」になってしまう
-        int planOrderIdx = plan.IndexOf(s.OrderNoColumn);
-        if (planOrderIdx >= 0)
-        {
-            string? other = plan.Rows
-                .Select(r => planOrderIdx < r.Count ? r[planOrderIdx].Trim() : "")
-                .FirstOrDefault(v => v.Length > 0 && !string.Equals(v, order, StringComparison.OrdinalIgnoreCase));
-            if (other != null)
-                throw new InvalidOperationException(
-                    $"入荷予定ファイルに別のオーダー番号「{other}」の行があります（今回のオーダー番号は「{order}」）。"
-                    + $"フォルダ名にすると同じ名前になるオーダー番号がないか確認してください: {planPath}");
-        }
+        string? other = OtherOrder(plan, s, order, Path.GetFileName(Path.GetDirectoryName(Path.GetFullPath(planPath)))!);
+        if (other != null)
+            throw new InvalidOperationException(
+                $"入荷予定ファイルに別のオーダー番号「{other}」の行があります（今回のオーダー番号は「{order}」）。"
+                + $"フォルダ名にすると同じ名前になるオーダー番号がないか確認してください: {planPath}");
 
         // 2. 状態の列（今回更新しなかった行に「完納」を入れる）が無ければ先頭の列に追加する
         //    既にあれば、その位置のまま使う（ユーザーが列を動かしていても、列名で探す）
@@ -145,7 +141,7 @@ internal static class PlanMerger
         // 行のキー: キー列の値（前後の空白を除く）を、値に出てこない区切り文字（\u001F = 制御文字 US）でつないだ文字列
         // （例えば "," でつなぐと、品番に "," が入っているときに別の行と同じキーになってしまうことがある）
         string KeyOf(List<string> row) =>
-            string.Join("\u001F", keyIdx.Select(i => i < row.Count ? row[i].Trim() : ""));
+            string.Join("\u001F", keyIdx.Select(i => i < row.Count ? KeyValue(row[i]) : ""));
 
         // キーが空の行（例: 品番が空）は、どれも同じキーになって1行にまとめられてしまうので、照合に使わない
         //   KeyColumns を指定したとき : キー列のどれか1つでも空なら「キーが空」
@@ -254,5 +250,54 @@ internal static class PlanMerger
         // 5. Excel に書き込む（最終更新日の列は、今回足したときだけ位置を渡して、シートにも列を挿入してもらう）
         PlanFile.Write(planPath, plan, s, statusIdx, statusInserted, lastUpdatedInserted ? lastUpdatedIdx : -1);
         return (added, updated);
+    }
+
+    /// <summary>
+    /// キーにするときのセルの値。前後の空白を除き、米国形式の日付（M/d/yyyy）で始まる値は、今の形式（yyyy/M/d）にする。
+    /// </summary>
+    /// <remarks>
+    /// <para>以前の版は、日付のセル（Excel の「短い日付形式」など）を 12/4/2026 のような米国形式で入荷予定ファイルに書いていた。
+    /// 今の版は日本の Excel と同じ 2026/12/4 で書くので、そのまま比べると、日付の列がキーに入っているとき
+    /// （KeyColumns が空のときも含む）に、更新後の最初の実行で既存の行がすべて「完納」になり、同じ行が「新規」で追加されてしまう。</para>
+    /// <para>キーを作るときだけ変える。セルの値は変えない（上書きした行は今の形式になり、上書きしなかった行は元の形式のまま残る）。</para>
+    /// <para>例: "12/4/2026" → "2026/12/4"、"12/4/2026 9:05" → "2026/12/4 9:05"、"2026/12/4" や "A-12/4/2026" はそのまま。
+    /// 月が 13 以上、日が 32 以上のときは日付ではないので変えない。</para>
+    /// </remarks>
+    internal static string KeyValue(string value)
+    {
+        string v = value.Trim();
+        var m = UsDate.Match(v);
+        if (!m.Success) return v;
+        int month = int.Parse(m.Groups[1].Value), day = int.Parse(m.Groups[2].Value);
+        if (month < 1 || month > 12 || day < 1 || day > 31) return v;
+        return $"{int.Parse(m.Groups[3].Value)}/{month}/{day}" + v.Substring(m.Length);
+    }
+
+    // 米国形式の日付（M/d/yyyy）。後ろに時刻が続いてもよい（"12/4/2026 9:05"）
+    private static readonly Regex UsDate = new(@"^([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})(?=$|\s)", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// 入荷予定ファイルにある、別のオーダー番号の行のオーダー番号（最初の1つ）。無ければ null。
+    /// </summary>
+    /// <remarks>
+    /// <para>オーダー番号の列の値が order と違い、しかもフォルダ名がその番号のフォルダにも見える（<see cref="OrderFolders.NameMatches"/>）
+    /// ときだけ「別のオーダー」とする。"A/1" のフォルダ「A_1：東京」に来た "A_1" や、「A1-2-東京」に来た "A1" が対象。</para>
+    /// <para>手で書いたメモ（「合計」など）や全角で打ち直した番号のように、このフォルダを指さない値は、別のオーダーとはしない
+    /// （その行は今までどおり「完納」になるだけ）。</para>
+    /// <para>大文字・小文字は区別しない（受信ファイルをオーダー番号で分けるときと同じ）。空の値と、オーダー番号の列が無いファイルは対象外。</para>
+    /// </remarks>
+    /// <param name="plan">入荷予定ファイルの表</param>
+    /// <param name="s">設定</param>
+    /// <param name="order">今回のオーダー番号</param>
+    /// <param name="folderName">入荷予定ファイルがあるフォルダの名前（パスではなく名前だけ）</param>
+    internal static string? OtherOrder(Table plan, Settings s, string order, string folderName)
+    {
+        int idx = plan.IndexOf(s.OrderNoColumn);
+        if (idx < 0) return null;
+        return plan.Rows
+            .Select(r => idx < r.Count ? r[idx].Trim() : "")
+            .Where(v => v.Length > 0 && !string.Equals(v, order, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(v => OrderFolders.NameMatches(s, folderName, v));
     }
 }

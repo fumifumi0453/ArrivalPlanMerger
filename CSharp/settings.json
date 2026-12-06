@@ -6,6 +6,7 @@
   "SheetName": "",
   "HeaderRow": 1,
 
+  // 分割CSVと入荷予定ファイルに残す列（この順番。OrderNoColumn と KeyColumns の列は必ず入れる）
   "OutputColumns": [ "オーダー番号", "品番", "品名", "数量", "入荷予定日" ],
   "OrderNoColumn": "オーダー番号",
   // オーダー名の列（フォルダ名に使う。OutputColumns に無くてもよい。"" ならオーダー番号だけ）

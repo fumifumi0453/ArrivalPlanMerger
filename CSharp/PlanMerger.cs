@@ -44,10 +44,14 @@ internal static class PlanMerger
     /// <param name="s">設定</param>
     /// <param name="enc">以前の CSV 版の入荷予定ファイルを読むときの文字コード</param>
     /// <param name="changes">この受信ファイルで行った変更の記録（作ったバックアップを書き足す）</param>
+    /// <param name="updatedAt">
+    /// 追加・上書きした行の最終更新日に入れる日時。省略したら今の日時。
+    /// 再構成（<see cref="PlanRebuilder"/>）で、分割CSV を作った日時を入れるのに使う
+    /// </param>
     /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える）</returns>
     /// <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いとき、別のオーダーの行があるときなど</exception>
     internal static (int added, int updated) Merge(string planPath, string order, Table incoming, Settings s, Encoding enc,
-                                                          FileChanges changes)
+                                                          FileChanges changes, DateTime? updatedAt = null)
     {
         // 1. 入荷予定ファイルを読む
         Table plan;
@@ -199,7 +203,7 @@ internal static class PlanMerger
 
         // 3. キーで照合して、上書きまたは追加する
         //    最終更新日は、このマージで追加・上書きした行すべてに同じ日時を入れる
-        string now = DateTime.Now.ToString(s.LastUpdatedFormat);
+        string now = (updatedAt ?? DateTime.Now).ToString(s.LastUpdatedFormat);
         int added = 0, updated = 0, skippedEmptyKey = 0;
         // 今回追加した行・上書きした行のキー（状態の列を決めるのに使う）
         var addedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

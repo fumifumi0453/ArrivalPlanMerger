@@ -14,10 +14,12 @@ namespace ArrivalPlanMerger;
 ///   → ⑧ 来なかったオーダーのフォルダに【完納】
 /// </code>
 /// <para>①〜⑦ は受信 Excel 1つずつ（<see cref="ProcessFile"/>）、⑧ は全部の受信 Excel が終わった後に1回だけ行う。</para>
+/// <para>引数に <c>--rebuild</c> を付けると、受信 Excel は読まずに、old フォルダの分割CSV から入荷予定ファイルを作り直す
+/// （<see cref="PlanRebuilder"/>）。</para>
 /// <para>終了コード（タスクスケジューラーやバッチファイルから結果を判定するのに使う）</para>
 /// <list type="bullet">
 ///   <item>0 = 成功（処理対象の Excel が無かったときも 0）</item>
-///   <item>1 = 一部失敗（失敗した受信 Excel は受信フォルダに残るので、次の実行で取り込み直す）</item>
+///   <item>1 = 一部失敗（失敗した受信 Excel は受信フォルダに残るので、次の実行で取り込み直す。再構成では、作り直せなかったフォルダがあった）</item>
 ///   <item>2 = 設定エラーなど、処理を始められなかった</item>
 ///   <item>3 = 別の ArrivalPlanMerger が実行中だったので、何もしなかった</item>
 /// </list>
@@ -26,8 +28,13 @@ internal static class Program
 {
     /// <summary>入口。設定を読み、受信 Excel を順に処理して、最後に完納処理を行う。</summary>
     /// <param name="args">
-    /// 1つ目に settings.json のパスを渡せる（省略したら exe と同じフォルダの settings.json）。
-    /// 例: <c>ArrivalPlanMerger.exe D:\設定\settings.json</c>
+    /// <list type="bullet">
+    ///   <item>引数なし: 通常の処理。設定は exe と同じフォルダの settings.json</item>
+    ///   <item><c>ArrivalPlanMerger.exe D:\設定\settings.json</c>: 通常の処理。設定ファイルを指定する</item>
+    ///   <item><c>ArrivalPlanMerger.exe --rebuild</c>: 全オーダーの入荷予定ファイルを、old フォルダの分割CSV から作り直す</item>
+    ///   <item><c>ArrivalPlanMerger.exe --rebuild A1 B2</c>: 指定したオーダーだけ作り直す</item>
+    ///   <item><c>ArrivalPlanMerger.exe --rebuild --settings D:\設定\settings.json A1</c>: 再構成で設定ファイルを指定する</item>
+    /// </list>
     /// </param>
     /// <returns>終了コード（クラスの説明を参照）</returns>
     private static int Main(string[] args)
@@ -35,9 +42,29 @@ internal static class Program
         // Shift_JIS など、.NET の標準では使えない文字コードを使えるようにする（CSV の読み書き用）
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-        // settings.json の場所。引数が無ければ exe と同じフォルダ
+        // 1つ目が --rebuild なら再構成。残りの引数は「--settings パス」と、作り直すオーダー番号
+        // それ以外は通常の処理で、1つ目が settings.json のパス（今までどおり）
+        bool rebuild = args.Length > 0 && string.Equals(args[0], "--rebuild", StringComparison.OrdinalIgnoreCase);
+        string? settingsArg = null;
+        var rebuildOrders = new List<string>();
+        if (rebuild)
+        {
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "--settings", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    settingsArg = args[++i];
+                else if (!string.IsNullOrWhiteSpace(args[i]))
+                    rebuildOrders.Add(args[i].Trim());
+            }
+        }
+        else if (args.Length > 0)
+        {
+            settingsArg = args[0];
+        }
+
+        // settings.json の場所。指定が無ければ exe と同じフォルダ
         // （カレントフォルダではなく exe の場所にするのは、ショートカットやタスクスケジューラーから起動しても同じ設定を読むため）
-        string settingsPath = args.Length > 0 ? args[0] : Path.Combine(AppContext.BaseDirectory, "settings.json");
+        string settingsPath = settingsArg ?? Path.Combine(AppContext.BaseDirectory, "settings.json");
         FileStream? runLock = null;
 
         try
@@ -52,6 +79,13 @@ internal static class Program
                 return 3;
             }
 
+            // 再構成（受信フォルダは見ない。ロックは通常の処理と同じものを使い、同時に動かないようにする）
+            if (rebuild)
+            {
+                int failed = PlanRebuilder.Run(settings, SettingsLoader.GetEncoding(settings.CsvEncoding), rebuildOrders);
+                return failed == 0 ? 0 : 1;
+            }
+
             // 受信フォルダの Excel を名前順に並べる（取り込む順番で「新規」「上書き」の結果が変わるため、順番を決めておく）
             var excelFiles = ListInputFiles(settings);
             if (excelFiles.Count == 0)
@@ -63,7 +97,7 @@ internal static class Program
 
             var encoding = SettingsLoader.GetEncoding(settings.CsvEncoding);
 
-            // 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、追加・上書きした行など）
+            // 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、使ったオーダー別フォルダ）
             var ctx = new RunContext();
             int errorCount = 0;
             foreach (var file in excelFiles)

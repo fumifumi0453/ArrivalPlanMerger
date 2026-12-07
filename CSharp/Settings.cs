@@ -14,6 +14,12 @@ namespace ArrivalPlanMerger;
 /// </remarks>
 public sealed class Settings
 {
+    /// <summary>
+    /// 設定を複製する（項目の値だけを写す浅い複製。リストは元と同じものを指すので、変更しないこと）。
+    /// 再構成（<see cref="PlanRebuilder"/>）で、作業用のファイルにはバックアップを取らない設定を作るのに使う。
+    /// </summary>
+    internal Settings Clone() => (Settings)MemberwiseClone();
+
     // ----------------------------------------------------------------
     // 受信ファイル（取り込む Excel）
     // ----------------------------------------------------------------

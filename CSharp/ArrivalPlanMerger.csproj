@@ -21,6 +21,10 @@
     <None Update="settings.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- 入荷予定ファイルの再構成（ArrivalPlanMerger.exe --rebuild）を確認してから実行するバッチ -->
+    <None Update="再構成.bat">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
 </Project>

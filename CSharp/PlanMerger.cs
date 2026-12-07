@@ -20,6 +20,8 @@ namespace ArrivalPlanMerger;
 /// <para>行の照合は「キー列」（設定の KeyColumns。既定はオーダー番号と品番）の値で行う。
 /// 大文字・小文字と、値の前後の空白は区別しない。
 /// 以前の版が書いた米国形式の日付（12/4/2026）と今の形式（2026/12/4）も、同じ値として照合する（<see cref="KeyValue"/>）。</para>
+/// <para>設定の KeyBlankValues に書いたキー列は、空白を決めた値として照合する
+/// （例: <c>{ "分納回数": "1" }</c> なら、分納回数が空白の行と「1」の行は同じ行）。</para>
 /// </remarks>
 internal static class PlanMerger
 {
@@ -30,7 +32,7 @@ internal static class PlanMerger
     /// <para>処理の流れ</para>
     /// <list type="number">
     ///   <item>入荷予定ファイルを読む（無ければ、以前の CSV 版から引き継ぐか、新しく作る）。既存ファイルならバックアップを取る</item>
-    ///   <item>状態の列・最終更新日の列が無ければ足す</item>
+    ///   <item>状態の列・最終更新日の列・キー列（KeyBlankValues の列）が無ければ足す</item>
     ///   <item>キーで照合して、同じキーの行は上書き、無ければ最後に追加</item>
     ///   <item>全行の状態の列を決め直す（この実行で追加・上書きした行は run に記録されている）</item>
     ///   <item>Excel に書き込む（書式・色は <see cref="PlanFile.Write"/> で付ける）</item>
@@ -88,25 +90,40 @@ internal static class PlanMerger
 
         // 2. 状態の列（今回更新しなかった行に「完納」を入れる）が無ければ先頭の列に追加する
         //    既にあれば、その位置のまま使う（ユーザーが列を動かしていても、列名で探す）
+        //    今回足した列は、Excel のシートにも列ごと挿入するよう、PlanFile.Write に伝える（insertedCols）
+        var insertedCols = new List<string>();
         string statusCol = s.StatusColumn;
-        bool statusInserted = false;
         if (plan.IndexOf(statusCol) < 0)
         {
             plan.Header.Insert(0, statusCol);
             foreach (var r in plan.Rows) r.Insert(0, "");
-            statusInserted = true;   // Excel のシートにも列を挿入するよう、PlanFile.Write に伝える
+            insertedCols.Add(statusCol);
         }
-        int statusIdx = plan.IndexOf(statusCol);
 
         // 最終更新日の列が無ければ最後の列に追加する
         // （既存の行の値は、下の「列数をそろえる」で空になる。上書きした行だけ日時が入る）
         string lastUpdatedCol = s.LastUpdatedColumn;
-        bool lastUpdatedInserted = false;
         if (plan.IndexOf(lastUpdatedCol) < 0)
         {
             plan.Header.Add(lastUpdatedCol);
-            lastUpdatedInserted = true;
+            insertedCols.Add(lastUpdatedCol);
         }
+
+        // KeyBlankValues を決めたキー列（例: 分納回数）が無ければ、最終更新日の列の前に追加する
+        // （KeyColumns に後から足したとき、既存の入荷予定ファイルが「キー列がありません」のエラーにならないように）
+        // 既存の行のこの列は空白になり、空白は KeyBlankValues の値（例: 1）として照合されるので、今までの行は「1」の行として上書きされる
+        foreach (var k in s.KeyColumns.Where(k => s.KeyBlankValues.ContainsKey(k) && plan.IndexOf(k) < 0))
+        {
+            int at = plan.IndexOf(lastUpdatedCol);
+            plan.Header.Insert(at, k);
+            // 列数が at より少ない行は、その先がすべて空なので、下の「列数をそろえる」で空が入る
+            foreach (var r in plan.Rows) if (r.Count >= at) r.Insert(at, "");
+            insertedCols.Add(k);
+            Log($"入荷予定ファイルにキー列「{k}」を追加: {planPath}");
+        }
+
+        // 列を足し終わってから位置を調べる（足した列の分、位置がずれるため）
+        int statusIdx = plan.IndexOf(statusCol);
         int lastUpdatedIdx = plan.IndexOf(lastUpdatedCol);
 
         // どの行も見出しと同じ列数にそろえる（足りない分は空文字）。以降は row[列番号] を範囲外を気にせず使える
@@ -141,15 +158,27 @@ internal static class PlanMerger
         // 行のキー: キー列の値（前後の空白を除く）を、値に出てこない区切り文字（\u001F = 制御文字 US）でつないだ文字列
         // （例えば "," でつなぐと、品番に "," が入っているときに別の行と同じキーになってしまうことがある）
         string KeyOf(List<string> row) =>
-            string.Join("\u001F", keyIdx.Select(i => i < row.Count ? KeyValue(row[i]) : ""));
+            string.Join("\u001F", Enumerable.Range(0, keyIdx.Length).Select(j => KeyCell(row, j)));
+
+        // キー列が空白のときに照合で使う値（KeyBlankValues）。keyIdx と同じ並びで、決めていない列は null
+        //   例: { "分納回数": "1" } なら、分納回数が空白の行は "1" として照合する（空白の行と 1 の行が同じキーになる）
+        var blankAs = keyCols.Select(k => s.KeyBlankValues.TryGetValue(k, out var v) ? KeyValue(v) : null).ToArray();
+
+        // j 番目のキー列の、キーにするときの値（KeyValue で整えた値。空白で KeyBlankValues があれば、その値）
+        string KeyCell(List<string> row, int j)
+        {
+            string v = keyIdx[j] < row.Count ? KeyValue(row[keyIdx[j]]) : "";
+            return v.Length == 0 && blankAs[j] != null ? blankAs[j]! : v;
+        }
 
         // キーが空の行（例: 品番が空）は、どれも同じキーになって1行にまとめられてしまうので、照合に使わない
         //   KeyColumns を指定したとき : キー列のどれか1つでも空なら「キーが空」
         //   KeyColumns が空のとき     : 共通の列がすべて空なら「キーが空」
+        // KeyBlankValues を決めた列は、空白でも値があるとみなすので「キーが空」の理由にならない
         bool keyColumnsGiven = s.KeyColumns.Count > 0;
         bool IsKeyEmpty(List<string> row) => keyColumnsGiven
-            ? keyIdx.Any(i => i >= row.Count || string.IsNullOrWhiteSpace(row[i]))
-            : keyIdx.All(i => i >= row.Count || string.IsNullOrWhiteSpace(row[i]));
+            ? Enumerable.Range(0, keyIdx.Length).Any(j => KeyCell(row, j).Length == 0)
+            : Enumerable.Range(0, keyIdx.Length).All(j => KeyCell(row, j).Length == 0);
 
         // 既存行のキー → 行番号（同じキーの行が複数あれば全部。大文字・小文字は区別しない）
         var index = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
@@ -247,8 +276,8 @@ internal static class PlanMerger
         }
 
 
-        // 5. Excel に書き込む（最終更新日の列は、今回足したときだけ位置を渡して、シートにも列を挿入してもらう）
-        PlanFile.Write(planPath, plan, s, statusIdx, statusInserted, lastUpdatedInserted ? lastUpdatedIdx : -1);
+        // 5. Excel に書き込む（今回足した列は位置を渡して、シートにも列ごと挿入してもらう）
+        PlanFile.Write(planPath, plan, s, statusIdx, insertedCols.Select(plan.IndexOf).ToList());
         return (added, updated);
     }
 

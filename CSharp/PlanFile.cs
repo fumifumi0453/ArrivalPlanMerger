@@ -68,7 +68,7 @@ internal static class PlanFile
     /// <para>処理の流れ（既存ファイルのとき）</para>
     /// <list type="number">
     ///   <item>読み込むときに飛ばした空行を、シートから行ごと削除する</item>
-    ///   <item>状態の列・最終更新日の列を今回足したときは、シートにも列を挿入する</item>
+    ///   <item>状態の列・最終更新日の列・キー列（KeyBlankValues の列）を今回足したときは、シートにも列を挿入する</item>
     ///   <item>見出しとデータを、すべて文字列として書き込む</item>
     ///   <item>前より行が減ったら、残った古い行を削除する</item>
     ///   <item>状態の列の値で、行の背景色を付け直す</item>
@@ -81,10 +81,12 @@ internal static class PlanFile
     /// <param name="table">書き込む表（<see cref="Read"/> で読んだ表をマージしたもの）</param>
     /// <param name="s">設定（シート名、状態の文字、色）</param>
     /// <param name="statusIdx">状態の列の位置（0始まり）。行の色を決めるのに使う</param>
-    /// <param name="statusInserted">状態の列を今回先頭に追加したか（既存ファイルなら列ごと挿入して書式もずらす）</param>
-    /// <param name="insertedLastUpdatedIdx">最終更新日の列を今回追加したときはその位置（0始まり）、追加していなければ -1</param>
-    internal static void Write(string path, Table table, Settings s, int statusIdx, bool statusInserted,
-                                      int insertedLastUpdatedIdx)
+    /// <param name="insertedColumns">
+    /// 今回 table に足した列の、table での位置（0始まり。状態・最終更新日・キー列）。
+    /// 既存ファイルなら、シートのこの位置に列ごと挿入して、列幅などの書式や見出しの右のメモもずらす。足していなければ空
+    /// </param>
+    internal static void Write(string path, Table table, Settings s, int statusIdx,
+                                      IReadOnlyCollection<int> insertedColumns)
     {
         string sheetName = s.PlanSheetName;
         // 既存ファイルがあれば開いて値だけ書き換える（列幅や色などの書式は残る）
@@ -103,14 +105,14 @@ internal static class PlanFile
             foreach (int r in table.BlankSheetRows.OrderByDescending(r => r))
                 ws.Row(r).Delete();
 
-            // 状態の列を今回追加したときは、シートにも列ごと挿入する（列幅などの書式もデータと一緒にずらす）
-            if (statusInserted && statusIdx == 0)
-                ws.Column(1).InsertColumnsBefore(1);
-
-            // 最終更新日の列を今回追加したときも、列ごと挿入する（見出しのすぐ右に手で書いたメモの列を上書きしないため）
-            // 位置は状態の列を足した後の位置なので、状態の列の挿入より後に行う
-            if (insertedLastUpdatedIdx >= 0)
-                ws.Column(insertedLastUpdatedIdx + 1).InsertColumnsBefore(1);
+            // 今回足した列（状態・最終更新日・キー列）は、シートにも列ごと挿入する
+            // （列幅などの書式もデータと一緒にずらし、見出しのすぐ右に手で書いたメモの列を上書きしないため）
+            // 位置は「足し終わった後の表」での位置なので、左（小さい位置）から順に挿入する。
+            // 左から挿入すれば、挿入する時点でそれより左の列はもう表と同じ並びになっている
+            //   例: 「品番, 最終更新日」に状態（0）と分納回数（2）を足すと、表は「状態, 品番, 分納回数, 最終更新日」。
+            //       シートの1列目に挿入 →「_, 品番, 最終更新日」、3列目に挿入 →「_, 品番, _, 最終更新日」
+            foreach (int c in insertedColumns.OrderBy(c => c))
+                ws.Column(c + 1).InsertColumnsBefore(1);
         }
 
         // 書き込む前の最終行（元の最終行より下に古い行が残らないよう後で消す）

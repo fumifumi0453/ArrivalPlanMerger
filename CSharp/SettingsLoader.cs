@@ -122,6 +122,12 @@ internal static class SettingsLoader
         // （分割CSV は OutputColumns の列だけになるので、キー列は OutputColumns に入っている必要がある）
         var notInOutput = s.KeyColumns.Where(k => !s.OutputColumns.Contains(k)).ToList();
         Require(notInOutput.Count == 0, $"KeyColumns の列が OutputColumns にありません: {string.Join(", ", notInOutput)}");
+        // キー列が空白のときの値。KeyColumns に無い列に書いても使われないので、打ち間違いとみなしてエラーにする
+        var blankNotKey = s.KeyBlankValues.Keys.Where(k => !s.KeyColumns.Contains(k)).ToList();
+        Require(blankNotKey.Count == 0, $"KeyBlankValues の列が KeyColumns にありません: {string.Join(", ", blankNotKey)}");
+        // 値が空白だと「空白は空白として照合」になり、書いた意味が無い（空白の行は今までどおり取り込まれない）
+        var blankEmpty = s.KeyBlankValues.Where(kv => string.IsNullOrWhiteSpace(kv.Value)).Select(kv => kv.Key).ToList();
+        Require(blankEmpty.Count == 0, $"KeyBlankValues の値が空です: {string.Join(", ", blankEmpty)}");
 
         // フォルダ名の形式。{order} が無い、または {name} より後ろにあると、オーダーフォルダの照合ができない
         // （既存フォルダは「フォルダ名の先頭がオーダー番号で決まる部分と一致するか」で探すため）

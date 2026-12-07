@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using ClosedXML.Excel;
 
 namespace ArrivalPlanMerger;
@@ -64,6 +65,7 @@ internal static class InputExcel
     /// （14番「2026/12/4」が「12/4/2026」になる、31番「2026年12月4日」がシリアル値になる、和暦・曜日の aaa が形式の文字列のまま出る など）は、
     /// <see cref="ExcelDateText"/> で日本語版 Excel の見え方にする。</para>
     /// <para>入荷予定ファイルを読むとき（<see cref="PlanFile.Read"/>）も、手で入力した日付のためにこれを使う。</para>
+    /// <para>数値のセルで、整数の最後に小数点だけが付いた文字列（「1.」）になったときは、小数点を外す（<see cref="TrimTrailingDecimalPoint"/>）。</para>
     /// </remarks>
     /// <param name="cell">セル</param>
     /// <returns>画面に見えている文字列</returns>
@@ -74,8 +76,24 @@ internal static class InputExcel
             string? text = ExcelDateText.Format(cell);
             if (text != null) return text;
         }
-        return cell.GetFormattedString();
+        string formatted = cell.GetFormattedString();
+        // 文字列のセルに入力した「1.」は、入力したとおりに残す（外すのは、表示形式で付いた小数点だけ）
+        return cell.DataType == XLDataType.Number ? TrimTrailingDecimalPoint(formatted) : formatted;
     }
+
+    /// <summary>
+    /// 数字の後ろの、最後の小数点を外す（例: "1." → "1"、"1,234." → "1,234"）。
+    /// </summary>
+    /// <remarks>
+    /// <para>表示形式が「0.##」「#,##0.###」のように小数部が省略できる形式だと、整数は Excel でも ClosedXML でも「1.」と表示される。
+    /// そのまま分割CSV・入荷予定ファイルに入れると、手で入力した「1」や KeyBlankValues の「1」と別の値になり、同じ行として照合できない。</para>
+    /// <para>小数点の後ろに空白だけがあるとき（「#,##0._)」などで付く右側の余白）も外す。空白は残す。</para>
+    /// <para>"1.5"、"1.0"、"(1.)" などは変えない。</para>
+    /// </remarks>
+    internal static string TrimTrailingDecimalPoint(string text) => TrailingDecimalPoint.Replace(text, "");
+
+    // 数字のすぐ後ろにあって、その後ろに空白しかない小数点
+    private static readonly Regex TrailingDecimalPoint = new(@"(?<=[0-9])\.(?=\s*$)", RegexOptions.CultureInvariant);
 
     /// <summary>
     /// ③ 抽出条件（RowFilters）をすべて満たす行だけを残す。

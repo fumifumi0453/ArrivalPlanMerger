@@ -283,6 +283,7 @@ internal static class PlanMerger
 
     /// <summary>
     /// キーにするときのセルの値。前後の空白を除き、米国形式の日付（M/d/yyyy）で始まる値は、今の形式（yyyy/M/d）にする。
+    /// 最後に小数点だけが付いた整数（「1.」）は、小数点を外す。
     /// </summary>
     /// <remarks>
     /// <para>以前の版は、日付のセル（Excel の「短い日付形式」など）を 12/4/2026 のような米国形式で入荷予定ファイルに書いていた。
@@ -291,16 +292,24 @@ internal static class PlanMerger
     /// <para>キーを作るときだけ変える。セルの値は変えない（上書きした行は今の形式になり、上書きしなかった行は元の形式のまま残る）。</para>
     /// <para>例: "12/4/2026" → "2026/12/4"、"12/4/2026 9:05" → "2026/12/4 9:05"、"2026/12/4" や "A-12/4/2026" はそのまま。
     /// 月が 13 以上、日が 32 以上のときは日付ではないので変えない。</para>
+    /// <para>以前の版は、表示形式が「0.##」などの数値のセルを「1.」のまま入荷予定ファイルに書いていた
+    /// （今の版は読み込むときに外す。<see cref="InputExcel.TrimTrailingDecimalPoint"/>）。
+    /// そのまま比べると「1.」と「1」（空白を KeyBlankValues で 1 とみなしたものを含む）が別の行になるので、キーを作るときは外す。
+    /// 外すのは値全体が数字（と桁区切りのカンマ、先頭の符号）で、最後が小数点のときだけ（例: "1." → "1"、"1,234." → "1,234"。"A1." はそのまま）。</para>
     /// </remarks>
     internal static string KeyValue(string value)
     {
         string v = value.Trim();
+        if (IntegerWithPoint.IsMatch(v)) v = v[..^1];
         var m = UsDate.Match(v);
         if (!m.Success) return v;
         int month = int.Parse(m.Groups[1].Value), day = int.Parse(m.Groups[2].Value);
         if (month < 1 || month > 12 || day < 1 || day > 31) return v;
         return $"{int.Parse(m.Groups[3].Value)}/{month}/{day}" + v.Substring(m.Length);
     }
+
+    // 最後に小数点だけが付いた整数（"1."、"-1,234."）
+    private static readonly Regex IntegerWithPoint = new(@"^[+-]?[0-9][0-9,]*\.$", RegexOptions.CultureInvariant);
 
     // 米国形式の日付（M/d/yyyy）。後ろに時刻が続いてもよい（"12/4/2026 9:05"）
     private static readonly Regex UsDate = new(@"^([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})(?=$|\s)", RegexOptions.CultureInvariant);

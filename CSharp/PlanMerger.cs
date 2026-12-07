@@ -13,7 +13,7 @@ namespace ArrivalPlanMerger;
 ///   状態 | オーダー番号 | 品番 | 品名 | 数量 | 入荷予定日 | 最終更新日 | （手で追加した列など）
 /// </code>
 /// <list type="bullet">
-///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、この実行で来なかった行は「完納」</item>
+///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、今回の受信ファイルに無かった行は「完納」</item>
 ///   <item>最終更新日: 行を追加・上書きした日時（内容が同じでも上書きしたら更新する）</item>
 ///   <item>受信ファイルに無い列（手で追加した列など）は、上書きしても元の値を残す</item>
 /// </list>
@@ -34,7 +34,7 @@ internal static class PlanMerger
     ///   <item>入荷予定ファイルを読む（無ければ、以前の CSV 版から引き継ぐか、新しく作る）。既存ファイルならバックアップを取る</item>
     ///   <item>状態の列・最終更新日の列・キー列（KeyBlankValues の列）が無ければ足す</item>
     ///   <item>キーで照合して、同じキーの行は上書き、無ければ最後に追加</item>
-    ///   <item>全行の状態の列を決め直す（この実行で追加・上書きした行は run に記録されている）</item>
+    ///   <item>全行の状態の列を、今回の受信ファイルの内容だけで決め直す</item>
     ///   <item>Excel に書き込む（書式・色は <see cref="PlanFile.Write"/> で付ける）</item>
     /// </list>
     /// </remarks>
@@ -43,12 +43,11 @@ internal static class PlanMerger
     /// <param name="incoming">このオーダーの分割した表（列は OutputColumns）</param>
     /// <param name="s">設定</param>
     /// <param name="enc">以前の CSV 版の入荷予定ファイルを読むときの文字コード</param>
-    /// <param name="run">この入荷予定ファイルについて、この実行で追加・上書きした行の記録（ここで書き足す）</param>
     /// <param name="changes">この受信ファイルで行った変更の記録（作ったバックアップを書き足す）</param>
     /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える）</returns>
     /// <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いとき、別のオーダーの行があるときなど</exception>
     internal static (int added, int updated) Merge(string planPath, string order, Table incoming, Settings s, Encoding enc,
-                                                          PlanRunState run, FileChanges changes)
+                                                          FileChanges changes)
     {
         // 1. 入荷予定ファイルを読む
         Table plan;
@@ -202,6 +201,10 @@ internal static class PlanMerger
         //    最終更新日は、このマージで追加・上書きした行すべてに同じ日時を入れる
         string now = DateTime.Now.ToString(s.LastUpdatedFormat);
         int added = 0, updated = 0, skippedEmptyKey = 0;
+        // 今回追加した行・上書きした行のキー（状態の列を決めるのに使う）
+        var addedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var updatedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         // 今回の分割した表で先に出てきた行（キー → 行の内容）。同じキーで内容が違う行を見つけて警告するため
         var seen = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         int conflicts = 0;
@@ -238,9 +241,10 @@ internal static class PlanMerger
                     newRow[lastUpdatedIdx] = now;
                     plan.Rows[t] = newRow;
                 }
-                // 同じ実行の中で先に追加した行は「追加」のまま（「新規」を消さない）
-                // （例: 同じ行が2つの受信 Excel に載っていたとき、1つ目で追加、2つ目で上書きになるが、今回初めて来た行なので「新規」のまま）
-                if (!run.Added.Contains(key)) run.Updated.Add(key);
+                // 同じ表の中で先に追加した行は「追加」のまま（「新規」を消さない）
+                // （例: 受信ファイルに同じキーの行が2つあると、1つ目で追加、2つ目で上書きになるが、今回初めて来た行なので「新規」のまま）
+                // 前の受信ファイルで追加した行は、今回の受信ファイルにとっては既にある行なので「上書き」（「新規」を消す）
+                if (!addedKeys.Contains(key)) updatedKeys.Add(key);
                 updated++;
             }
             else
@@ -249,7 +253,7 @@ internal static class PlanMerger
                 row[lastUpdatedIdx] = now;
                 plan.Rows.Add(row);
                 index[key] = new List<int> { plan.Rows.Count - 1 };
-                run.Added.Add(key);
+                addedKeys.Add(key);
                 added++;
             }
         }
@@ -260,18 +264,20 @@ internal static class PlanMerger
                 + "後の行の内容で上書きしたので、先の行は入荷予定ファイルに残りません。"
                 + "分納などで同じキーの行がある場合は、KeyColumns に列を追加してください。");
 
-        // 4. 状態の列（この実行の中で先に取り込んだ別のExcelの分も含めて判定する）
+        // 4. 状態の列。今回の受信ファイルの内容だけで決める
         //   追加した行       → 「新規」
         //   上書きした行     → 空（「新規」も消す）
         //   更新しなかった行 → 「完納」
         //   キーが空の行は照合できないので「完納」
-        // 前回の実行で付いた「新規」「完納」も、ここで全行決め直す
+        // 前回の実行や、同じ実行の中の前の受信ファイルで付いた「新規」「完納」も、ここで全行決め直す
+        // （受信ファイルが複数あるとき、状態はこのオーダーが載っていた最後の受信ファイルで決まる。
+        //   1つずつ別々に実行したのと同じ結果になる）
         for (int i = 0; i < plan.Rows.Count; i++)
         {
             string k = IsKeyEmpty(plan.Rows[i]) ? "" : KeyOf(plan.Rows[i]);
             plan.Rows[i][statusIdx] =
-                k.Length > 0 && run.Added.Contains(k) ? s.NewText
-                : k.Length > 0 && run.Updated.Contains(k) ? ""
+                k.Length > 0 && addedKeys.Contains(k) ? s.NewText
+                : k.Length > 0 && updatedKeys.Contains(k) ? ""
                 : s.CompletedText;
         }
 

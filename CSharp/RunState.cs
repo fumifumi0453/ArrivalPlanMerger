@@ -3,39 +3,6 @@ using static ArrivalPlanMerger.Logger;
 namespace ArrivalPlanMerger;
 
 /// <summary>
-/// 1回の実行の中で、ある入荷予定ファイルに追加・上書きした行のキー。
-/// </summary>
-/// <remarks>
-/// <para>状態の列（新規・空・完納）は、マージのたびに入荷予定ファイルの全行について決め直す。
-/// このとき「今回のマージで来た行か」だけで判定すると、同じオーダーが2つの受信 Excel に分かれて載っていた場合に、
-/// 1つ目で追加した行が2つ目のマージで「来なかった行」とみなされて完納になってしまう。</para>
-/// <para>そこで、1回の実行の中で追加・上書きした行のキーをここに覚えておき、
-/// 2つ目以降のマージでも「この実行で来た行」として扱う。</para>
-/// <para>キーは <c>PlanMerger.Merge</c> の中で作る文字列（キー列の値を区切り文字でつないだもの）。
-/// 大文字・小文字は区別しない。</para>
-/// </remarks>
-public sealed class PlanRunState
-{
-    /// <summary>この実行で新しく追加した行のキー（状態は「新規」になる）。</summary>
-    public HashSet<string> Added { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>
-    /// この実行で上書きした行のキー（状態は空になる）。
-    /// 同じ実行の中で先に追加した行を上書きしたときは、Added のまま（「新規」を消さない）なので、ここには入らない。
-    /// </summary>
-    public HashSet<string> Updated { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>中身を複製する。エラーで元に戻すときのために、受信ファイルを処理する前の状態を取っておくのに使う。</summary>
-    public PlanRunState Clone()
-    {
-        var c = new PlanRunState();
-        c.Added.UnionWith(Added);
-        c.Updated.UnionWith(Updated);
-        return c;
-    }
-}
-
-/// <summary>
 /// 1つの受信ファイルを処理する間に行った変更の記録。途中でエラーになったら、これを使って元に戻す。
 /// </summary>
 /// <remarks>
@@ -52,12 +19,6 @@ public sealed class FileChanges
     /// この受信ファイルで初めて触る前に記録する。ファイルが無かったとき（この回で新しく作るとき）は null。
     /// </summary>
     public Dictionary<string, byte[]?> PlanOriginals { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>
-    /// 入荷予定ファイルのパス → この受信ファイルを処理する前の <see cref="PlanRunState"/> の複製。
-    /// それまでの実行で一度も触っていなかったときは null（元に戻すときは記録ごと消す）。
-    /// </summary>
-    public Dictionary<string, PlanRunState?> RunStateSnapshots { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// この受信ファイルで初めて <see cref="RunContext.ProcessedFolders"/>（今回分割ファイルを作ったフォルダ）に加えたフォルダ。
@@ -83,7 +44,7 @@ public sealed class FileChanges
                            && CreatedBackups.Count == 0 && CreatedFolders.Count == 0;
 
     /// <summary>この受信ファイルで行った変更を元に戻す。</summary>
-    /// <param name="ctx">実行全体の情報。今回分割ファイルを作ったフォルダや、行の記録をこの受信ファイルの前の状態に戻す。</param>
+    /// <param name="ctx">実行全体の情報。今回分割ファイルを作ったフォルダを、この受信ファイルの前の状態に戻す。</param>
     /// <returns>
     /// 入荷予定ファイルを全部元に戻せたら true。
     /// 1つでも戻せなかったら false（例: 入荷予定ファイルを Excel で開いたままで、上書きできなかった）。
@@ -114,13 +75,6 @@ public sealed class FileChanges
                 ok = false;
                 Log($"[エラー] 入荷予定ファイルを元に戻せませんでした: {plan} ({ex.Message})");
             }
-        }
-
-        // 実行中に覚えている「追加・上書きした行」を、この受信ファイルの前の状態に戻す
-        foreach (var (plan, snapshot) in RunStateSnapshots)
-        {
-            if (snapshot == null) ctx.RunStates.Remove(plan);
-            else ctx.RunStates[plan] = snapshot;
         }
 
         // 「今回分割ファイルを作ったフォルダ」から外す（エラーがあった回は完納処理をしないが、念のため正しい状態にしておく）
@@ -177,15 +131,9 @@ public sealed class RunContext
     public HashSet<string> ProcessedFolders { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// 入荷予定ファイルのパス → 今回の実行で追加・上書きした行（<see cref="PlanRunState"/>）。
-    /// 同じオーダーが複数の受信 Excel に載っていても、先に取り込んだ行を完納にしないために使う。
-    /// </summary>
-    public Dictionary<string, PlanRunState> RunStates { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>
     /// オーダー番号 → 今回の実行で使ったオーダー別フォルダ。
     /// 受信 Excel ごとにオーダー名が違っても、実行の途中でフォルダ名を変えないために使う
-    /// （変えると入荷予定ファイルのパスが変わり、<see cref="RunStates"/> で覚えた行と結びつかなくなる）。
+    /// （1回の実行の中でフォルダ名が何度も変わらないように。名前は次の実行で、そのときのオーダー名に付け直す）。
     /// </summary>
     public Dictionary<string, string> OrderFolders { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

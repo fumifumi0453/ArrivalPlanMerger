@@ -58,7 +58,7 @@ internal static class OrderFolders
         }
 
         // 同じ実行の中で既に使ったフォルダがあれば、そのまま使う
-        // （受信ファイルごとにオーダー名が違っても、実行の途中でフォルダ名を変えない。変えると先に取り込んだ行が「完納」になる）
+        // （受信ファイルごとにオーダー名が違っても、実行の途中でフォルダ名を変えない。1回の実行の中でフォルダ名が何度も変わらないように）
         if (ctx.OrderFolders.TryGetValue(order, out var used) && Directory.Exists(used))
         {
             if (!string.Equals(Path.GetFileName(used), desiredName, StringComparison.OrdinalIgnoreCase))

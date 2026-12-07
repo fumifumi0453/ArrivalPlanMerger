@@ -329,20 +329,14 @@ internal static class Program
             // ⑥ 入荷予定ファイルにマージする
             string planPath = Path.Combine(folder, s.PlanFileName);
 
-            // エラーのときに元に戻せるよう、この受信ファイルで初めて触る入荷予定ファイルは変更前を覚えておく
-            //   ・ファイルの中身（無ければ null = この回で新しく作る）
-            //   ・この実行で追加・上書きした行の記録（無ければ null = この実行で初めて触る）
+            // エラーのときに元に戻せるよう、この受信ファイルで初めて触る入荷予定ファイルは変更前の中身を覚えておく
+            // （無ければ null = この回で新しく作る）
             // 同じ受信ファイルで2回目に触るときは、1回目の前の状態を残したいので上書きしない
             if (!changes.PlanOriginals.ContainsKey(planPath))
-            {
                 changes.PlanOriginals[planPath] = File.Exists(planPath) ? FileUtil.ReadAllBytesShared(planPath) : null;
-                changes.RunStateSnapshots[planPath] = ctx.RunStates.TryGetValue(planPath, out var before) ? before.Clone() : null;
-            }
 
-            // この入荷予定ファイルについて、この実行で追加・上書きした行の記録（無ければ作る）
-            if (!ctx.RunStates.TryGetValue(planPath, out var run))
-                ctx.RunStates[planPath] = run = new PlanRunState();
-            var (added, updated) = PlanMerger.Merge(planPath, order, part, s, enc, run, changes);
+            // 状態の列（新規・空・完納）は、この受信ファイルの内容だけで決める（受信ファイルが複数あっても、1つずつ判定する）
+            var (added, updated) = PlanMerger.Merge(planPath, order, part, s, enc, changes);
             Log($"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
 
             // ⑦ マージに使った新しいファイルをオールドフォルダに移動する

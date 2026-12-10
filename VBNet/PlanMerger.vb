@@ -51,8 +51,9 @@ Friend Module PlanMerger
     ''' <param name="fillOnly">
     ''' True なら、今の入荷予定ファイルの値を優先する（手配情報 --tehai）。同じキーの行は上書きせず、空のセルだけ incoming の値で埋める。
     ''' 最終更新日は、セルを埋めた行だけ更新する。
-''' 状態の列は、増えた行を「完納」にする（手配情報にしか無い行は、もう入荷して受信ファイルから消えた行のため）。
-''' 有る行は空、無い行は「完納」（False のときと同じ）
+    ''' 状態の列は、増えた行を「完納」にする（手配情報にしか無い行は、もう入荷して受信ファイルから消えた行のため）。
+    ''' 有る行は空。ただし、もう「完納」になっている行は「完納」のまま（手配情報には入荷済みの行も載っているため）。
+    ''' 無い行は「完納」（False のときと同じ）
     ''' </param>
     ''' <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える。fillOnly のときは、空のセルを埋めた行数）</returns>
     ''' <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いとき、別のオーダーの行があるときなど</exception>
@@ -322,7 +323,7 @@ Friend Module PlanMerger
 
         ' 4. 状態の列。今回の受信ファイルの内容だけで決める
         '   追加した行       → 「新規」（手配情報 fillOnly のときは「完納」。手配情報にしか無い行は、もう入荷して受信ファイルから消えた行）
-        '   上書きした行     → 空（「新規」も消す）
+        '   上書きした行     → 空（「新規」も消す。手配情報 fillOnly のときは、もう「完納」の行は「完納」のまま）
         '   更新しなかった行 → 「完納」
         '   キーが空の行は照合できないので「完納」
         ' 前回の実行や、同じ実行の中の前の受信ファイルで付いた「新規」「完納」も、ここで全行決め直す
@@ -330,10 +331,12 @@ Friend Module PlanMerger
         '   1つずつ別々に実行したのと同じ結果になる）
         For i As Integer = 0 To plan.Rows.Count - 1
             Dim k As String = If(isKeyEmpty(plan.Rows(i)), "", keyOf(plan.Rows(i)))
+            ' 決め直す前の状態（手配情報のとき、もう「完納」の行を「完納」のまま残すのに使う）
+            Dim wasCompleted As Boolean = String.Equals(plan.Rows(i)(statusIdx).Trim(), s.CompletedText, StringComparison.Ordinal)
             If k.Length > 0 AndAlso addedKeys.Contains(k) Then
                 plan.Rows(i)(statusIdx) = If(fillOnly, s.CompletedText, s.NewText)
             ElseIf k.Length > 0 AndAlso updatedKeys.Contains(k) Then
-                plan.Rows(i)(statusIdx) = ""
+                plan.Rows(i)(statusIdx) = If(fillOnly AndAlso wasCompleted, s.CompletedText, "")
             Else
                 plan.Rows(i)(statusIdx) = s.CompletedText
             End If

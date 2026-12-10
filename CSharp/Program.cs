@@ -110,7 +110,7 @@ internal static class Program
             // 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、使ったオーダー別フォルダ）
             var ctx = new RunContext { TehaiMode = tehai };
             if (tehai)
-                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にします。フォルダ名は変えません）");
+                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にし、もう「完納」の行は「完納」のままにします。フォルダ名は変えません）");
             int errorCount = 0;
             foreach (var file in excelFiles)
             {

@@ -113,7 +113,7 @@ Friend Module Program
             ' 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、使ったオーダー別フォルダ）
             Dim ctx As New RunContext With {.TehaiMode = tehai}
             If tehai Then
-                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。フォルダ名は変えません）")
+                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にします。フォルダ名は変えません）")
             End If
             Dim errorCount As Integer = 0
             For Each excelFile In excelFiles
@@ -402,7 +402,7 @@ Friend Module Program
             ' 手配情報（--tehai）のときは、今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけにする
             Dim result = PlanMerger.Merge(planPath, order, part, s, enc, changes, fillOnly:=ctx.TehaiMode)
             Log(If(ctx.TehaiMode,
-                $"オーダー {order}（手配情報）: 追加 {result.added} 行 / 空のセルを埋めた {result.updated} 行",
+                $"オーダー {order}（手配情報）: 追加 {result.added} 行（完納） / 空のセルを埋めた {result.updated} 行",
                 $"オーダー {order}: 追加 {result.added} 行 / 上書き {result.updated} 行"))
 
             ' ⑦ マージに使った新しいファイルをオールドフォルダに移動する

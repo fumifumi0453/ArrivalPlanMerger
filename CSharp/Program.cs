@@ -110,7 +110,7 @@ internal static class Program
             // 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、使ったオーダー別フォルダ）
             var ctx = new RunContext { TehaiMode = tehai };
             if (tehai)
-                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。フォルダ名は変えません）");
+                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にします。フォルダ名は変えません）");
             int errorCount = 0;
             foreach (var file in excelFiles)
             {
@@ -409,7 +409,7 @@ internal static class Program
             // 手配情報（--tehai）のときは、今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけにする
             var (added, updated) = PlanMerger.Merge(planPath, order, part, s, enc, changes, fillOnly: ctx.TehaiMode);
             Log(ctx.TehaiMode
-                ? $"オーダー {order}（手配情報）: 追加 {added} 行 / 空のセルを埋めた {updated} 行"
+                ? $"オーダー {order}（手配情報）: 追加 {added} 行（完納） / 空のセルを埋めた {updated} 行"
                 : $"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
 
             // ⑦ マージに使った新しいファイルをオールドフォルダに移動する

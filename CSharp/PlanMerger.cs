@@ -13,7 +13,7 @@ namespace ArrivalPlanMerger;
 ///   状態 | オーダー番号 | 品番 | 品名 | 数量 | 入荷予定日 | 最終更新日 | （手で追加した列など）
 /// </code>
 /// <list type="bullet">
-///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、今回の受信ファイルに無かった行は「完納」</item>
+///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、今回の受信ファイルに無かった行は「完納」（手配情報 --tehai で追加した行は、入荷済みの行なので「完納」）</item>
 ///   <item>最終更新日: 行を追加・上書きした日時（内容が同じでも上書きしたら更新する）</item>
 ///   <item>受信ファイルに無い列（手で追加した列、手配情報 --tehai で飛ばした列など）は、上書きしても元の値を残す</item>
 /// </list>
@@ -50,7 +50,9 @@ internal static class PlanMerger
     /// </param>
     /// <param name="fillOnly">
     /// true なら、今の入荷予定ファイルの値を優先する（手配情報 --tehai）。同じキーの行は上書きせず、空のセルだけ incoming の値で埋める。
-    /// 最終更新日は、セルを埋めた行だけ更新する。状態の列の決め方は false のときと同じ（増えた行は新規、有る行は空、無い行は完納）
+    /// 最終更新日は、セルを埋めた行だけ更新する。
+/// 状態の列は、増えた行を「完納」にする（手配情報にしか無い行は、もう入荷して受信ファイルから消えた行のため）。
+/// 有る行は空、無い行は「完納」（false のときと同じ）
     /// </param>
     /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える。fillOnly のときは、空のセルを埋めた行数）</returns>
     /// <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いとき、別のオーダーの行があるときなど</exception>
@@ -300,7 +302,7 @@ internal static class PlanMerger
                 + "分納などで同じキーの行がある場合は、KeyColumns に列を追加してください。");
 
         // 4. 状態の列。今回の受信ファイルの内容だけで決める
-        //   追加した行       → 「新規」
+        //   追加した行       → 「新規」（手配情報 fillOnly のときは「完納」。手配情報にしか無い行は、もう入荷して受信ファイルから消えた行）
         //   上書きした行     → 空（「新規」も消す）
         //   更新しなかった行 → 「完納」
         //   キーが空の行は照合できないので「完納」
@@ -311,7 +313,7 @@ internal static class PlanMerger
         {
             string k = IsKeyEmpty(plan.Rows[i]) ? "" : KeyOf(plan.Rows[i]);
             plan.Rows[i][statusIdx] =
-                k.Length > 0 && addedKeys.Contains(k) ? s.NewText
+                k.Length > 0 && addedKeys.Contains(k) ? (fillOnly ? s.CompletedText : s.NewText)
                 : k.Length > 0 && updatedKeys.Contains(k) ? ""
                 : s.CompletedText;
         }

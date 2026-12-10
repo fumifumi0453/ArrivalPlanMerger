@@ -15,7 +15,7 @@ namespace ArrivalPlanMerger;
 /// <list type="bullet">
 ///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、今回の受信ファイルに無かった行は「完納」</item>
 ///   <item>最終更新日: 行を追加・上書きした日時（内容が同じでも上書きしたら更新する）</item>
-///   <item>受信ファイルに無い列（手で追加した列など）は、上書きしても元の値を残す</item>
+///   <item>受信ファイルに無い列（手で追加した列、AllowMissingColumns で飛ばした列など）は、上書きしても元の値を残す</item>
 /// </list>
 /// <para>行の照合は「キー列」（設定の KeyColumns。既定はオーダー番号と品番）の値で行う。
 /// 大文字・小文字と、値の前後の空白は区別しない。
@@ -72,15 +72,15 @@ internal static class PlanMerger
         }
         else
         {
-            // 入荷予定ファイルが無ければ、分割した表と同じ列で新しく作る
+            // 入荷予定ファイルが無ければ、OutputColumns の列で新しく作る（NewPlanHeader）
             plan = new Table();
-            plan.Header.AddRange(incoming.Header);
+            plan.Header.AddRange(NewPlanHeader(incoming, s));
             Log($"入荷予定ファイルが無いため新規作成: {planPath}");
         }
 
-        // 空のファイルなら新しいファイルの列で作る
+        // 空のファイルなら OutputColumns の列で作る
         if (plan.Header.Count == 0)
-            plan.Header.AddRange(incoming.Header);
+            plan.Header.AddRange(NewPlanHeader(incoming, s));
 
         // 別のオーダーの行が入っていないか確かめる
         // オーダー番号のフォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
@@ -323,6 +323,18 @@ internal static class PlanMerger
 
     // 米国形式の日付（M/d/yyyy）。後ろに時刻が続いてもよい（"12/4/2026 9:05"）
     private static readonly Regex UsDate = new(@"^([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})(?=$|\s)", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// 新しく作る入荷予定ファイルの列（状態・最終更新日の列は、この後で足す）。
+    /// OutputColumns の列（この順番）と、分割した表にあって OutputColumns に無い列。
+    /// </summary>
+    /// <remarks>
+    /// 分割した表の列ではなく OutputColumns で作るのは、受信 Excel に無い列を飛ばしたとき（AllowMissingColumns）や、
+    /// その列が無い古い分割CSV から再構成したときにも、入荷予定ファイルにその列を作っておくため。
+    /// 作っておかないと、後の受信ファイルにその列があっても「入荷予定ファイルに無い列」として取り込めない。
+    /// </remarks>
+    private static List<string> NewPlanHeader(Table incoming, Settings s) =>
+        s.OutputColumns.Concat(incoming.Header.Where(h => !s.OutputColumns.Contains(h))).ToList();
 
     /// <summary>
     /// 入荷予定ファイルにある、別のオーダー番号の行のオーダー番号（最初の1つ）。無ければ null。

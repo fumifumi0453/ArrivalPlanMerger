@@ -289,9 +289,18 @@ internal static class Program
         if (!string.IsNullOrWhiteSpace(s.OrderNameColumn)) needed.Add(s.OrderNameColumn);
         needed.AddRange(s.RowFilters.Select(f => f.Column));
         var missingCols = needed.Distinct().Where(c => source.IndexOf(c) < 0).ToList();
-        if (missingCols.Count > 0)
+
+        // AllowMissingColumns が true なら、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
+        // 飛ばした列は分割CSV に入れず、入荷予定ファイルではその列を前の値のままにする（PlanMerger.Merge は、分割した表に無い列を変えない）
+        var skipped = s.AllowMissingColumns ? missingCols.Where(c => CanBeMissing(c, s)).ToList() : new List<string>();
+        var stillMissing = missingCols.Except(skipped).ToList();
+        if (stillMissing.Count > 0)
             throw new InvalidOperationException(
-                $"Excelに列がありません: {string.Join(", ", missingCols)}（見出し行は {s.HeaderRow} 行目として読んでいます）");
+                $"Excelに列がありません: {string.Join(", ", stillMissing)}（見出し行は {s.HeaderRow} 行目として読んでいます）"
+                + (s.AllowMissingColumns ? "。オーダー番号・キー・オーダー名・抽出条件の列は、AllowMissingColumns が true でも必要です" : ""));
+        if (skipped.Count > 0)
+            Log($"[警告] Excelに列がありません: {string.Join(", ", skipped)}。この列は取り込まず、入荷予定ファイルの値をそのままにします（新しい行は空）");
+        var outputColumns = s.OutputColumns.Where(c => !skipped.Contains(c)).ToList();
 
         // ③ 必要な行だけ抜き出す（条件は元の全列で判定するので、残さない列でも絞り込める）
         var filtered = InputExcel.FilterRows(source, s.RowFilters);
@@ -319,12 +328,27 @@ internal static class Program
             groupTable.Header.AddRange(filtered.Header);
             groupTable.Rows.AddRange(g);
 
-            // ② 必要な列だけに加工する（列の並びは OutputColumns の順になる）
-            var part = InputExcel.SelectColumns(groupTable, s.OutputColumns);
+            // ② 必要な列だけに加工する（列の並びは OutputColumns の順になる。無くて飛ばした列は入れない）
+            var part = InputExcel.SelectColumns(groupTable, outputColumns);
 
             MergeOrder(g.Key, name, part, timestamp, s, enc, ctx, changes);
         }
     }
+
+    /// <summary>
+    /// 受信 Excel に無くても取り込める列か（AllowMissingColumns が true のとき）。
+    /// </summary>
+    /// <remarks>
+    /// 出力する列（OutputColumns）のうち、オーダー番号の列・オーダー名の列・抽出条件の列でなく、
+    /// キー列なら KeyBlankValues を決めてある列（空白を決めた値として照合できる列）だけ。
+    /// キー列が無いとどの行も照合できず、入荷予定ファイルの全行が「完納」になってしまう。
+    /// </remarks>
+    private static bool CanBeMissing(string column, Settings s) =>
+        s.OutputColumns.Contains(column)
+        && column != s.OrderNoColumn
+        && column != s.OrderNameColumn
+        && !s.RowFilters.Any(f => f.Column == column)
+        && (!s.KeyColumns.Contains(column) || s.KeyBlankValues.ContainsKey(column));
 
     /// <summary>
     /// オーダー1つ分の ⑤〜⑦。

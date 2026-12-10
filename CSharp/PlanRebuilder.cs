@@ -23,7 +23,8 @@ namespace ArrivalPlanMerger;
 /// </list>
 /// <para>今の仕様に合わせるところ</para>
 /// <list type="bullet">
-///   <item>列は今の OutputColumns にそろえる（分割CSV に無い列は空、OutputColumns に無い列は取り込まない）。
+///   <item>入荷予定ファイルの列は今の OutputColumns になる。OutputColumns に無い列は取り込まない。
+///         分割CSV に無い列は、その分割CSV では前の値のまま（新しい行は空。通常の処理で AllowMissingColumns が列を飛ばしたときと同じ）。
 ///         例: 分納回数の列が無かったころの分割CSV は、分納回数が空白 = KeyBlankValues の「1」として照合される</item>
 ///   <item>値全体が「1.」のような最後に小数点だけが付いた整数は「1」に、米国形式の日付（12/4/2026）は今の形式（2026/12/4）にする
 ///         （以前の版が分割CSV に書いた値。今の版で受信 Excel を読んだときと同じ値になる）</item>
@@ -221,7 +222,7 @@ internal static class PlanRebuilder
                 Log($"  {Path.GetFileName(csv)}: 追加 {added} 行 / 上書き {updated} 行");
             }
             foreach (var (col, n) in missingColumns)
-                Log($"  分割CSV {n} 件に列「{col}」が無いため、空として取り込みました");
+                Log($"  分割CSV {n} 件に列「{col}」が無いため、その分割CSV ではこの列を前の値のままにしました（新しい行は空）");
 
             // 今の入荷予定ファイルを backup に保存してから、作り直したファイルで置き換える
             // （一時ファイルに写してから置き換えるので、途中で落ちても入荷予定ファイルが壊れない）
@@ -259,16 +260,19 @@ internal static class PlanRebuilder
     /// 分割CSV の表を、今の OutputColumns の列（この順番）の表にする。値は今の仕様の形にそろえる（<see cref="ToCurrentValue"/>）。
     /// </summary>
     /// <remarks>
-    /// 分割CSV に無い列は空にする。OutputColumns に無い列は捨てる。すべての値が空の行は取り込まない。
+    /// <para>OutputColumns に無い列は捨てる。すべての値が空の行は取り込まない。</para>
+    /// <para>分割CSV に無い列は表に入れない。マージは分割した表に無い列を変えないので、その列は前の値のままになる
+    /// （新しい行は空。入荷予定ファイルには、OutputColumns の列がすべて作られる）。</para>
     /// </remarks>
     private static Table ToCurrentColumns(Table src, Settings s)
     {
-        var idx = s.OutputColumns.Select(c => src.IndexOf(c)).ToArray();
+        var columns = s.OutputColumns.Where(c => src.IndexOf(c) >= 0).ToList();
+        var idx = columns.Select(c => src.IndexOf(c)).ToArray();
         var dst = new Table();
-        dst.Header.AddRange(s.OutputColumns);
+        dst.Header.AddRange(columns);
         foreach (var row in src.Rows)
         {
-            var r = idx.Select(i => i >= 0 && i < row.Count ? ToCurrentValue(row[i]) : "").ToList();
+            var r = idx.Select(i => i < row.Count ? ToCurrentValue(row[i]) : "").ToList();
             if (r.All(string.IsNullOrWhiteSpace)) continue;
             dst.Rows.Add(r);
         }

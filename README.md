@@ -1,6 +1,7 @@
 # ArrivalPlanMerger
 
 受信したExcelから入荷予定ファイルを自動更新するツールです。
+C# 版（`CSharp/`）と、同じ動作の VB.NET 版（`VBNet/`）があります。どちらか一方を使います。
 
 1. Excel を CSV にする
    - 受信フォルダの Excel はファイル名の順に読み込む（数字は数値として比べる。エクスプローラーの名前順に近い並び。読み込む順番はログに出す）
@@ -132,6 +133,17 @@ ArrivalPlanMerger.exe --rebuild [オーダー番号 …]      入荷予定ファ
 - CSV 版入荷予定ファイルを引き継ぐとき、`CsvEncoding` と文字コードが違う、`"` が閉じていないなど CSV の形が壊れているときはエラーにする（文字化けしたまま引き継がないように）
   - ファイルの先頭に BOM があれば、その文字コード（UTF-8 / UTF-16 など）で読む。BOM の後ろに読めないバイトがあるときもエラーにする
   - `"…"` で囲んだ値の前後の空白（`, "abc" ,`）は読み飛ばす
+
+## VBNet/ (VB.NET 版)
+
+C# 版と全く同じ動作の VB.NET 版です（.NET 10 コンソールアプリ）。
+
+- 動作・`settings.json`・引数（`--tehai`、`--rebuild` など）・終了コード・ログ・ロック・バッチファイル（`再構成.bat`、`強制実行.bat`）は C# 版と同じ。このファイルの説明は、そのまま VB.NET 版にも当てはまる
+- Visual Studio で `VBNet/ArrivalPlanMerger.vbproj` を開き、C# 版と同じように発行（フォルダー）すると、ランタイム不要の単一 exe（win-x64）ができる
+  - exe の名前も同じ `ArrivalPlanMerger.exe`。実行先にコピーするファイルも C# 版と同じなので、C# 版の exe と置き換えて使える
+- ソースの構成は C# 版と1対1（`Program.cs` ↔ `Program.vb` など）。C# の static クラスは VB の `Module` にしている
+- `Option Strict On` / `Option Explicit On` / `Option Infer On` / `Option Compare Binary`
+- 機能や `settings.json` の既定値を変えるときは、C# 版と VB.NET 版の両方を直す
 
 ## 動作の詳細
 

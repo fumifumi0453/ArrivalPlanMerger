@@ -1,0 +1,71 @@
+{
+  // パスは絶対パスでも、exe を実行したときのカレントフォルダからの相対パスでも書ける
+  "InputFolder": "受信",
+  // 処理が終わった受信ファイルの移動先（必須。InputFolder とは別のフォルダにする）
+  "ProcessedFolder": "受信\\処理済",
+  "SheetName": "",
+  "HeaderRow": 1,
+
+  // 分割CSVと入荷予定ファイルに残す列（この順番。OrderNoColumn と KeyColumns の列は必ず入れる）
+  "OutputColumns": [ "オーダー番号", "品番", "品名", "数量", "入荷予定日", "分納回数" ],
+  "OrderNoColumn": "オーダー番号",
+  // オーダー名の列（フォルダ名に使う。OutputColumns に無くてもよい。"" ならオーダー番号だけ）
+  "OrderNameColumn": "オーダー名",
+
+  // 残す行の条件（すべて満たす行だけ残す。[] なら全行）
+  // Operator: Equals / NotEquals / Contains / NotContains / In / NotIn / Empty / NotEmpty / Regex
+  "RowFilters": [
+    { "Column": "数量", "Operator": "NotEmpty" },
+    { "Column": "区分", "Operator": "In", "Values": [ "入荷", "追加" ] }
+  ],
+
+  "OrderRootFolder": "オーダー",
+  "CreateOrderFolderIfMissing": true,
+  // オーダー別フォルダ名。{order} = オーダー番号, {name} = オーダー名
+  // 区切りは全角の「：」（半角の : はフォルダ名に使えない）
+  // 同じオーダー番号の既存フォルダ（オーダー名が違う、以前の形式「番号」「番号__名前」「[番号]名前」など）は自動でこの名前に付け直す
+  "OrderFolderNameFormat": "{order}：{name}",
+  // 今回分割ファイルが作られなかったオーダーは、フォルダ名の前に CompletedFolderPrefix を付ける（中のファイルは操作しない）
+  // 完納になったオーダーがまた来たら、印を外して使う
+  "CompleteMissingOrders": true,
+  "CompletedFolderPrefix": "【完納】",
+  "SplitFileNameFormat": "{order}_{timestamp}.csv",
+
+  // 入荷予定ファイル（Excel）。同じ名前の .csv が既にあれば、初回にその内容を引き継ぐ
+  "PlanFileName": "入荷予定.xlsx",
+  "PlanSheetName": "入荷予定",
+  // 最後の列に追加する最終更新日（行を追加・上書きしたときに現在時刻を入れる）
+  "LastUpdatedColumn": "最終更新日",
+  "LastUpdatedFormat": "yyyy/MM/dd HH:mm:ss",
+  // 先頭の列に追加する状態の列
+  //   新しく追加した行     → NewText（後で上書きされたら消す）
+  //   上書きした行         → 空
+  //   今回更新しなかった行 → CompletedText
+  "StatusColumn": "状態",
+  "NewText": "新規",
+  "CompletedText": "完納",
+  // 状態が「完納」の行の背景色（"#RRGGBB"。"" なら色を付けない）
+  "UntouchedRowColor": "#D9D9D9",
+  // 状態が「新規」の行の背景色（"#RRGGBB"。"" なら色を付けない）
+  "AddedRowColor": "#FFFF00",
+  // 入荷予定ファイルの行と受信ファイルの行を「同じ行」とみなす列（値が同じ行は上書き、無い行は追加）
+  "KeyColumns": [ "オーダー番号", "品番", "分納回数" ],
+  // キー列が空白のときに、照合で使う値（"列名": "値"。KeyColumns の列だけ書ける）
+  //   分納回数が空白の行は 1 として照合する（空白と 1 は同じ行。2 は別の行）。セルの値は変えない（空白は空白のまま）
+  //   既存の入荷予定ファイルに分納回数の列が無ければ、最終更新日の列の前に足す（今までの行は空白 = 1 として照合される）
+  "KeyBlankValues": { "分納回数": "1" },
+
+  // マージに使った分割CSVの移動先
+  //   "old"      → 各オーダーフォルダの中の old
+  //   ".\\old"   → カレントフォルダの old\オーダーフォルダ名
+  "OldFolder": "old",
+
+  "CsvEncoding": "shift_jis",
+  // 入荷予定ファイルのバックアップ。各オーダーフォルダの backup に日時付きで保存し、新しい方から BackupGenerations 世代だけ残す（0 ならバックアップしない）
+  "BackupGenerations": 10,
+  "BackupFolder": "backup",
+
+  // ログの保存日数（古いログは削除。0 なら削除しない）と、1ファイルの上限サイズ(KB)
+  "LogRetentionDays": 30,
+  "LogMaxSizeKB": 1024
+}

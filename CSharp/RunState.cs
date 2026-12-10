@@ -125,23 +125,25 @@ public sealed class FileChanges
 public sealed class RunContext
 {
     /// <summary>
-    /// 受信 Excel に出力列（OutputColumns）が無くても取り込むか（引数 --allow-missing-columns）。
+    /// 手配情報モード（引数 --tehai）。受信フォルダの Excel を、受信ファイルではなく手配情報として読む。
     /// </summary>
     /// <remarks>
-    /// <para>true のとき、受信 Excel に無い列は分割CSV に入れず、入荷予定ファイルではその列を前の値のままにする
-    /// （上書きした行も、その列は変えない。新しく追加した行は空。新しく作る入荷予定ファイルには、OutputColumns の列をすべて作る）。
-    /// 空で上書きすると、入荷予定ファイルの値が消えてしまうため。</para>
-    /// <para>例: 分納回数の列が無い受信ファイルは、分納回数が空白（KeyBlankValues の「1」）として照合する。</para>
-    /// <para>次の列は true でも必要（無ければ今までどおりエラー）。</para>
+    /// <para>受信ファイルを長い間受け取れず、入荷予定ファイルの更新が空いてしまったときに、
+    /// 手配情報（入荷予定の情報がすべてまとまっているもの）から仮の入荷予定ファイルを作るために使う。</para>
+    /// <para>通常の処理との違い</para>
     /// <list type="bullet">
-    ///   <item>オーダー番号の列（OrderNoColumn）: ファイルを分けられないため</item>
-    ///   <item>KeyBlankValues を決めていないキー列（例: 品番）: どの行も照合できず、入荷予定ファイルの全行が「完納」になってしまうため</item>
-    ///   <item>オーダー名の列（OrderNameColumn）: フォルダ名からオーダー名が消えてしまうため</item>
-    ///   <item>抽出条件（RowFilters）の列: 取り込まないはずの行まで取り込んでしまうため</item>
+    ///   <item>出力列（OutputColumns）が Excel に無くても取り込む。無い列は分割CSV に入れない
+    ///         （例: 分納回数の列が無い手配情報は、分納回数が空白 = KeyBlankValues の「1」として照合する）。
+    ///         オーダー番号の列、KeyBlankValues を決めていないキー列、オーダー名の列、抽出条件の列は必要（無ければエラー）</item>
+    ///   <item>今の入荷予定ファイル（これまでの受信ファイルの中間ファイルをマージした結果）の値を優先する。
+    ///         手配情報は、入荷予定ファイルに無い行の追加と、空のセルを埋めるのにだけ使う（PlanMerger.Merge の fillOnly）</item>
+    ///   <item>状態の列は受信ファイルと同じに決める: 増えた行は「新規」、手配情報に有る行は空、無い行は「完納」</item>
+    ///   <item>フォルダ名は変えない（【完納】の付け外し、オーダー名の付け直しをしない）。無いオーダーのフォルダは作る</item>
+    ///   <item>分割CSV は old ではなく old\手配 に移す。再構成（--rebuild）は old\手配 を読まないので、
+    ///         再構成で手配情報が受信ファイルとして取り込まれることはない</item>
     /// </list>
-    /// <para>settings.json ではなく引数にしているのは、列が足りない受信ファイルが来たときだけ、その回に限って使うため。</para>
     /// </remarks>
-    public bool AllowMissingColumns { get; init; }
+    public bool TehaiMode { get; init; }
 
     /// <summary>
     /// 今回の実行で分割ファイルを作ったオーダー別フォルダ（絶対パス、末尾の \ なし）。

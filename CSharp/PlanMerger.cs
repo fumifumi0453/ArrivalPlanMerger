@@ -15,7 +15,7 @@ namespace ArrivalPlanMerger;
 /// <list type="bullet">
 ///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、今回の受信ファイルに無かった行は「完納」</item>
 ///   <item>最終更新日: 行を追加・上書きした日時（内容が同じでも上書きしたら更新する）</item>
-///   <item>受信ファイルに無い列（手で追加した列、--allow-missing-columns で飛ばした列など）は、上書きしても元の値を残す</item>
+///   <item>受信ファイルに無い列（手で追加した列、手配情報 --tehai で飛ばした列など）は、上書きしても元の値を残す</item>
 /// </list>
 /// <para>行の照合は「キー列」（設定の KeyColumns。既定はオーダー番号と品番）の値で行う。
 /// 大文字・小文字と、値の前後の空白は区別しない。
@@ -48,10 +48,14 @@ internal static class PlanMerger
     /// 追加・上書きした行の最終更新日に入れる日時。省略したら今の日時。
     /// 再構成（<see cref="PlanRebuilder"/>）で、分割CSV を作った日時を入れるのに使う
     /// </param>
-    /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える）</returns>
+    /// <param name="fillOnly">
+    /// true なら、今の入荷予定ファイルの値を優先する（手配情報 --tehai）。同じキーの行は上書きせず、空のセルだけ incoming の値で埋める。
+    /// 最終更新日は、セルを埋めた行だけ更新する。状態の列の決め方は false のときと同じ（増えた行は新規、有る行は空、無い行は完納）
+    /// </param>
+    /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える。fillOnly のときは、空のセルを埋めた行数）</returns>
     /// <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いとき、別のオーダーの行があるときなど</exception>
     internal static (int added, int updated) Merge(string planPath, string order, Table incoming, Settings s, Encoding enc,
-                                                          FileChanges changes, DateTime? updatedAt = null)
+                                                          FileChanges changes, DateTime? updatedAt = null, bool fillOnly = false)
     {
         // 1. 入荷予定ファイルを読む
         Table plan;
@@ -234,22 +238,47 @@ internal static class PlanMerger
 
             if (index.TryGetValue(key, out var targets))
             {
-                // 内容が同じでも上書きし、最終更新日を更新する
-                // 新しいファイルに無い列（状態・最終更新日・手で追加した列）は元の値を残す
-                foreach (int t in targets)
+                if (fillOnly)
                 {
-                    var old = plan.Rows[t];
-                    var newRow = new List<string>(row);
-                    for (int c = 0; c < newRow.Count; c++)
-                        if (map[c] < 0) newRow[c] = old[c];
-                    newRow[lastUpdatedIdx] = now;
-                    plan.Rows[t] = newRow;
+                    // 手配情報（--tehai）: 今の入荷予定ファイルの値を優先する。空のセルだけ手配情報の値で埋める
+                    // 最終更新日は、埋めた行だけ更新する（何も変えない行は、受信ファイルで更新した日時のまま残す）
+                    bool filledAny = false;
+                    foreach (int t in targets)
+                    {
+                        var old = plan.Rows[t];
+                        bool filled = false;
+                        for (int c = 0; c < old.Count; c++)
+                        {
+                            if (map[c] >= 0 && string.IsNullOrWhiteSpace(old[c]) && !string.IsNullOrWhiteSpace(row[c]))
+                            {
+                                old[c] = row[c];
+                                filled = true;
+                            }
+                        }
+                        if (filled) { old[lastUpdatedIdx] = now; filledAny = true; }
+                    }
+                    if (filledAny) updated++;
+                }
+                else
+                {
+                    // 内容が同じでも上書きし、最終更新日を更新する
+                    // 新しいファイルに無い列（状態・最終更新日・手で追加した列）は元の値を残す
+                    foreach (int t in targets)
+                    {
+                        var old = plan.Rows[t];
+                        var newRow = new List<string>(row);
+                        for (int c = 0; c < newRow.Count; c++)
+                            if (map[c] < 0) newRow[c] = old[c];
+                        newRow[lastUpdatedIdx] = now;
+                        plan.Rows[t] = newRow;
+                    }
+                    updated++;
                 }
                 // 同じ表の中で先に追加した行は「追加」のまま（「新規」を消さない）
                 // （例: 受信ファイルに同じキーの行が2つあると、1つ目で追加、2つ目で上書きになるが、今回初めて来た行なので「新規」のまま）
                 // 前の受信ファイルで追加した行は、今回の受信ファイルにとっては既にある行なので「上書き」（「新規」を消す）
+                // 手配情報で値を変えなかった行も、手配情報に有る行なので「上書き」と同じ扱い（状態は空）
                 if (!addedKeys.Contains(key)) updatedKeys.Add(key);
-                updated++;
             }
             else
             {
@@ -265,7 +294,9 @@ internal static class PlanMerger
             Log($"[警告] キー列（{string.Join("・", keyCols)}）が空の行は取り込みません: {skippedEmptyKey} 行");
         if (conflicts > 0)
             Log($"[警告] 受信ファイルに、キー列が同じで内容が違う行があります（{conflicts} 行。例: {firstConflict}）。"
-                + "後の行の内容で上書きしたので、先の行は入荷予定ファイルに残りません。"
+                + (fillOnly
+                    ? "先の行の内容を残し、空のセルだけ後の行で埋めました。"
+                    : "後の行の内容で上書きしたので、先の行は入荷予定ファイルに残りません。")
                 + "分納などで同じキーの行がある場合は、KeyColumns に列を追加してください。");
 
         // 4. 状態の列。今回の受信ファイルの内容だけで決める
@@ -329,7 +360,7 @@ internal static class PlanMerger
     /// OutputColumns の列（この順番）と、分割した表にあって OutputColumns に無い列。
     /// </summary>
     /// <remarks>
-    /// 分割した表の列ではなく OutputColumns で作るのは、受信 Excel に無い列を飛ばしたとき（--allow-missing-columns）や、
+    /// 分割した表の列ではなく OutputColumns で作るのは、手配情報（--tehai）で Excel に無い列を飛ばしたときや、
     /// その列が無い古い分割CSV から再構成したときにも、入荷予定ファイルにその列を作っておくため。
     /// 作っておかないと、後の受信ファイルにその列があっても「入荷予定ファイルに無い列」として取り込めない。
     /// </remarks>

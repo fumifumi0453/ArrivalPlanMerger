@@ -24,7 +24,7 @@ namespace ArrivalPlanMerger;
 /// <para>今の仕様に合わせるところ</para>
 /// <list type="bullet">
 ///   <item>入荷予定ファイルの列は今の OutputColumns になる。OutputColumns に無い列は取り込まない。
-///         分割CSV に無い列は、その分割CSV では前の値のまま（新しい行は空。通常の処理で --allow-missing-columns が列を飛ばしたときと同じ）。
+///         分割CSV に無い列は、その分割CSV では前の値のまま（新しい行は空。手配情報 --tehai で Excel に無い列を飛ばしたときと同じ）。
 ///         例: 分納回数の列が無かったころの分割CSV は、分納回数が空白 = KeyBlankValues の「1」として照合される</item>
 ///   <item>値全体が「1.」のような最後に小数点だけが付いた整数は「1」に、米国形式の日付（12/4/2026）は今の形式（2026/12/4）にする
 ///         （以前の版が分割CSV に書いた値。今の版で受信 Excel を読んだときと同じ値になる）</item>
@@ -123,6 +123,8 @@ internal static class PlanRebuilder
     /// <para>日時はファイル名の yyyyMMdd_HHmmss（SplitFileNameFormat の {timestamp}）。名前に無ければファイルの更新日時。
     /// 同じ日時のものはファイル名の順（同じ秒に作った2つ目には _2 が付くので、元の順番になる）。</para>
     /// <para>OldFolder が空でオーダーフォルダの直下を見るときに、以前の CSV 版の入荷予定ファイル（入荷予定.csv）を取り込まないよう除く。</para>
+    /// <para>old の直下だけを見る。手配情報（--tehai）の分割CSV は old\手配 に置いているので、再構成では取り込まない
+    /// （手配情報は仮の情報なので、受信ファイルとして取り込み直すと、受信ファイルの値を上書きしてしまう）。</para>
     /// </remarks>
     private static List<(string Path, DateTime Time)> ListSplitFiles(string folder, Settings s)
     {

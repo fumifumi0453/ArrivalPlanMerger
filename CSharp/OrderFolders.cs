@@ -67,7 +67,7 @@ internal static class OrderFolders
             return used;
         }
 
-        var folder = FindOrCreate(s, order, desiredName, changes);
+        var folder = FindOrCreate(s, order, desiredName, changes, rename: !ctx.TehaiMode);
         if (folder != null) ctx.OrderFolders[order] = folder;
         return folder;
     }
@@ -148,8 +148,11 @@ internal static class OrderFolders
     /// <param name="order">オーダー番号</param>
     /// <param name="desiredName">付けたいフォルダ名（<see cref="OrderFolderName"/> で作ったもの）</param>
     /// <param name="changes">この受信ファイルで行った変更の記録（新しく作ったフォルダを書き足す）</param>
+    /// <param name="rename">
+    /// false なら、見つかったフォルダの名前を付け直さずにそのまま使う（手配情報 --tehai。【完納】の印もオーダー名も変えない）
+    /// </param>
     /// <returns>オーダー別フォルダのパス。フォルダが無く、作らない設定のときは null</returns>
-    private static string? FindOrCreate(Settings s, string order, string desiredName, FileChanges changes)
+    private static string? FindOrCreate(Settings s, string order, string desiredName, FileChanges changes, bool rename = true)
     {
         string desired = Path.Combine(s.OrderRootFolder, desiredName);
         if (Directory.Exists(desired)) return desired;   // Windows のフォルダ名は大文字・小文字を区別しないので、"a1：…" も見つかる
@@ -200,6 +203,9 @@ internal static class OrderFolders
             // 見つかったフォルダを、今の形式の名前に付け直す（完納の印もここで外れる）
             // 付け直しは、エラーで元に戻すときも戻さない（次の実行でも同じ名前に付け直すだけなので）
             string found = existing[0];
+
+            // 手配情報（--tehai）のときは付け直さない。仮の情報なので、【完納】の印もオーダー名もそのまま
+            if (!rename) return found;
             try
             {
                 Directory.Move(found, desired);

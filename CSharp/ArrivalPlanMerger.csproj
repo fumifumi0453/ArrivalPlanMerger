@@ -25,7 +25,7 @@
     <None Update="再構成.bat">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- 受信 Excel に出力列が無くても取り込むモードを、確認してから実行するバッチ（README の 1. を参照） -->
+    <!-- 手配情報モードを、確認してから実行するバッチ（README の「手配情報モード」を参照） -->
     <None Update="強制実行.bat">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>

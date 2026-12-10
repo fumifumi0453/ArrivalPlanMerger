@@ -26,12 +26,15 @@ namespace ArrivalPlanMerger;
 /// </remarks>
 internal static class Program
 {
+    /// <summary>手配情報（--tehai）の分割CSV を置く、old の中のフォルダ名。</summary>
+    internal const string TehaiOldFolderName = "手配";
+
     /// <summary>入口。設定を読み、受信 Excel を順に処理して、最後に完納処理を行う。</summary>
     /// <param name="args">
     /// <list type="bullet">
     ///   <item>引数なし: 通常の処理。設定は exe と同じフォルダの settings.json</item>
     ///   <item><c>ArrivalPlanMerger.exe D:\設定\settings.json</c>: 通常の処理。設定ファイルを指定する（<c>--settings パス</c> でもよい）</item>
-    ///   <item><c>ArrivalPlanMerger.exe --allow-missing-columns</c>: 受信 Excel に出力列が無くても取り込む（<see cref="RunContext.AllowMissingColumns"/>）</item>
+    ///   <item><c>ArrivalPlanMerger.exe --tehai</c>: 受信フォルダの Excel を手配情報として読み、仮の入荷予定ファイルを作る（<see cref="RunContext.TehaiMode"/>）</item>
     ///   <item><c>ArrivalPlanMerger.exe --rebuild</c>: 全オーダーの入荷予定ファイルを、old フォルダの分割CSV から作り直す</item>
     ///   <item><c>ArrivalPlanMerger.exe --rebuild A1 B2</c>: 指定したオーダーだけ作り直す</item>
     ///   <item><c>ArrivalPlanMerger.exe --rebuild --settings D:\設定\settings.json A1</c>: 再構成で設定ファイルを指定する</item>
@@ -45,10 +48,10 @@ internal static class Program
 
         // 引数を読む。-- で始まるものは切り替え（順番は自由。大文字・小文字は区別しない）、それ以外は位置の引数
         //   --rebuild                再構成（位置の引数は、作り直すオーダー番号）
-        //   --allow-missing-columns  受信 Excel に出力列が無くても取り込む（通常の処理だけ）
+        //   --tehai                  手配情報モード。受信フォルダの Excel を手配情報として読む（通常の処理だけ）
         //   --settings パス          settings.json のパス
         // 通常の処理では、位置の引数の1つ目が settings.json のパス（今までどおり）
-        bool rebuild = false, allowMissingColumns = false;
+        bool rebuild = false, tehai = false;
         string? settingsArg = null, badArg = null;
         var positional = new List<string>();
         for (int i = 0; i < args.Length; i++)
@@ -56,7 +59,7 @@ internal static class Program
             string a = args[i].Trim();
             if (a.Length == 0) continue;
             if (string.Equals(a, "--rebuild", StringComparison.OrdinalIgnoreCase)) rebuild = true;
-            else if (string.Equals(a, "--allow-missing-columns", StringComparison.OrdinalIgnoreCase)) allowMissingColumns = true;
+            else if (string.Equals(a, "--tehai", StringComparison.OrdinalIgnoreCase)) tehai = true;
             else if (string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) settingsArg = args[++i];
             else if (a.StartsWith("--")) badArg ??= a;   // 知らない切り替え（打ち間違いを黙って無視しないよう、ログを開いてからエラーにする）
             else positional.Add(a);
@@ -74,7 +77,7 @@ internal static class Program
             var settings = LoadSettingsAndOpenLog(settingsPath);
             if (badArg != null)
                 throw new InvalidOperationException(
-                    $"知らない引数です: {badArg}（使えるのは --rebuild、--allow-missing-columns、--settings パス）");
+                    $"知らない引数です: {badArg}（使えるのは --rebuild、--tehai、--settings パス）");
 
             // 二重起動の防止。ログを開いた後に行うので、「別の実行中」もログに残る
             runLock = TryLockRun();
@@ -87,8 +90,8 @@ internal static class Program
             // 再構成（受信フォルダは見ない。ロックは通常の処理と同じものを使い、同時に動かないようにする）
             if (rebuild)
             {
-                // 再構成は分割CSV に無い列をいつも前の値のままにするので、--allow-missing-columns は要らない
-                if (allowMissingColumns) Log("再構成では --allow-missing-columns は使いません（分割CSV に無い列は、いつも前の値のままにします）");
+                // 再構成は old の分割CSV だけを読むので、--tehai は関係ない
+                if (tehai) Log("再構成では --tehai は使いません（old の分割CSV から作り直します。old\\手配 は読みません）");
                 int failed = PlanRebuilder.Run(settings, SettingsLoader.GetEncoding(settings.CsvEncoding), rebuildOrders);
                 return failed == 0 ? 0 : 1;
             }
@@ -105,9 +108,9 @@ internal static class Program
             var encoding = SettingsLoader.GetEncoding(settings.CsvEncoding);
 
             // 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、使ったオーダー別フォルダ）
-            var ctx = new RunContext { AllowMissingColumns = allowMissingColumns };
-            if (allowMissingColumns)
-                Log("--allow-missing-columns: 受信 Excel に出力列が無くても取り込みます（無い列は入荷予定ファイルの値をそのままにします）");
+            var ctx = new RunContext { TehaiMode = tehai };
+            if (tehai)
+                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。フォルダ名は変えません）");
             int errorCount = 0;
             foreach (var file in excelFiles)
             {
@@ -299,14 +302,14 @@ internal static class Program
         needed.AddRange(s.RowFilters.Select(f => f.Column));
         var missingCols = needed.Distinct().Where(c => source.IndexOf(c) < 0).ToList();
 
-        // --allow-missing-columns のときは、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
+        // 手配情報モード（--tehai）のときは、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
         // 飛ばした列は分割CSV に入れず、入荷予定ファイルではその列を前の値のままにする（PlanMerger.Merge は、分割した表に無い列を変えない）
-        var skipped = ctx.AllowMissingColumns ? missingCols.Where(c => CanBeMissing(c, s)).ToList() : new List<string>();
+        var skipped = ctx.TehaiMode ? missingCols.Where(c => CanBeMissing(c, s)).ToList() : new List<string>();
         var stillMissing = missingCols.Except(skipped).ToList();
         if (stillMissing.Count > 0)
             throw new InvalidOperationException(
                 $"Excelに列がありません: {string.Join(", ", stillMissing)}（見出し行は {s.HeaderRow} 行目として読んでいます）"
-                + (ctx.AllowMissingColumns ? "。オーダー番号・キー・オーダー名・抽出条件の列は、--allow-missing-columns でも必要です" : ""));
+                + (ctx.TehaiMode ? "。オーダー番号・キー・オーダー名・抽出条件の列は、手配情報（--tehai）でも必要です" : ""));
         if (skipped.Count > 0)
             Log($"[警告] Excelに列がありません: {string.Join(", ", skipped)}。この列は取り込まず、入荷予定ファイルの値をそのままにします（新しい行は空）");
         var outputColumns = s.OutputColumns.Where(c => !skipped.Contains(c)).ToList();
@@ -345,7 +348,7 @@ internal static class Program
     }
 
     /// <summary>
-    /// 受信 Excel に無くても取り込める列か（--allow-missing-columns のとき）。
+    /// 受信 Excel に無くても取り込める列か（手配情報モード --tehai のとき）。
     /// </summary>
     /// <remarks>
     /// 出力する列（OutputColumns）のうち、オーダー番号の列・オーダー名の列・抽出条件の列でなく、
@@ -403,8 +406,11 @@ internal static class Program
                 changes.PlanOriginals[planPath] = File.Exists(planPath) ? FileUtil.ReadAllBytesShared(planPath) : null;
 
             // 状態の列（新規・空・完納）は、この受信ファイルの内容だけで決める（受信ファイルが複数あっても、1つずつ判定する）
-            var (added, updated) = PlanMerger.Merge(planPath, order, part, s, enc, changes);
-            Log($"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
+            // 手配情報（--tehai）のときは、今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけにする
+            var (added, updated) = PlanMerger.Merge(planPath, order, part, s, enc, changes, fillOnly: ctx.TehaiMode);
+            Log(ctx.TehaiMode
+                ? $"オーダー {order}（手配情報）: 追加 {added} 行 / 空のセルを埋めた {updated} 行"
+                : $"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
 
             // ⑦ マージに使った新しいファイルをオールドフォルダに移動する
             //    （同じ名前のファイルがあれば _2, _3 … を付けて、上書きしない）
@@ -412,6 +418,8 @@ internal static class Program
             string oldFolder = Path.IsPathRooted(s.OldFolder)
                 ? Path.Combine(s.OldFolder, Path.GetFileName(folder))
                 : Path.Combine(folder, s.OldFolder);
+            // 手配情報（--tehai）の分割CSV は old\手配 に分けて置く（再構成は old の直下だけを読むので、手配情報は取り込まない）
+            if (ctx.TehaiMode) oldFolder = Path.Combine(oldFolder, TehaiOldFolderName);
             Directory.CreateDirectory(oldFolder);
             string movedTo = FileUtil.UniquePath(Path.Combine(oldFolder, Path.GetFileName(splitPath)));
             File.Move(splitPath, movedTo);
@@ -435,7 +443,7 @@ internal static class Program
     ///   <item>エラーがあった（失敗した受信ファイルに載っていたオーダーが、来なかったように見える）</item>
     ///   <item>分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など。全オーダーが完納になってしまう）</item>
     /// </list>
-    /// <para>設定の CompleteMissingOrders が false なら何もしない。</para>
+    /// <para>設定の CompleteMissingOrders が false のとき、手配情報モード（--tehai）のときは何もしない。</para>
     /// </remarks>
     /// <param name="s">設定</param>
     /// <param name="ctx">実行全体で共有する情報（今回分割ファイルを作ったフォルダ）</param>
@@ -444,6 +452,12 @@ internal static class Program
     private static int CompleteMissingOrders(Settings s, RunContext ctx, int errorCount)
     {
         if (!s.CompleteMissingOrders) return 0;
+        if (ctx.TehaiMode)
+        {
+            // 手配情報は仮の入荷予定なので、フォルダの【完納】の付け外しは行わない
+            Log("手配情報（--tehai）を読んだ回は、フォルダの【完納】の付け外しは行いません。");
+            return 0;
+        }
         if (errorCount > 0)
         {
             Log("[警告] エラーがあったため、分割ファイルが無かったオーダーの完納処理は行いません。");

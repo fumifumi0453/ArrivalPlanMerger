@@ -30,7 +30,8 @@ internal static class Program
     /// <param name="args">
     /// <list type="bullet">
     ///   <item>引数なし: 通常の処理。設定は exe と同じフォルダの settings.json</item>
-    ///   <item><c>ArrivalPlanMerger.exe D:\設定\settings.json</c>: 通常の処理。設定ファイルを指定する</item>
+    ///   <item><c>ArrivalPlanMerger.exe D:\設定\settings.json</c>: 通常の処理。設定ファイルを指定する（<c>--settings パス</c> でもよい）</item>
+    ///   <item><c>ArrivalPlanMerger.exe --allow-missing-columns</c>: 受信 Excel に出力列が無くても取り込む（<see cref="RunContext.AllowMissingColumns"/>）</item>
     ///   <item><c>ArrivalPlanMerger.exe --rebuild</c>: 全オーダーの入荷予定ファイルを、old フォルダの分割CSV から作り直す</item>
     ///   <item><c>ArrivalPlanMerger.exe --rebuild A1 B2</c>: 指定したオーダーだけ作り直す</item>
     ///   <item><c>ArrivalPlanMerger.exe --rebuild --settings D:\設定\settings.json A1</c>: 再構成で設定ファイルを指定する</item>
@@ -42,25 +43,26 @@ internal static class Program
         // Shift_JIS など、.NET の標準では使えない文字コードを使えるようにする（CSV の読み書き用）
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-        // 1つ目が --rebuild なら再構成。残りの引数は「--settings パス」と、作り直すオーダー番号
-        // それ以外は通常の処理で、1つ目が settings.json のパス（今までどおり）
-        bool rebuild = args.Length > 0 && string.Equals(args[0], "--rebuild", StringComparison.OrdinalIgnoreCase);
-        string? settingsArg = null;
-        var rebuildOrders = new List<string>();
-        if (rebuild)
+        // 引数を読む。-- で始まるものは切り替え（順番は自由。大文字・小文字は区別しない）、それ以外は位置の引数
+        //   --rebuild                再構成（位置の引数は、作り直すオーダー番号）
+        //   --allow-missing-columns  受信 Excel に出力列が無くても取り込む（通常の処理だけ）
+        //   --settings パス          settings.json のパス
+        // 通常の処理では、位置の引数の1つ目が settings.json のパス（今までどおり）
+        bool rebuild = false, allowMissingColumns = false;
+        string? settingsArg = null, badArg = null;
+        var positional = new List<string>();
+        for (int i = 0; i < args.Length; i++)
         {
-            for (int i = 1; i < args.Length; i++)
-            {
-                if (string.Equals(args[i], "--settings", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
-                    settingsArg = args[++i];
-                else if (!string.IsNullOrWhiteSpace(args[i]))
-                    rebuildOrders.Add(args[i].Trim());
-            }
+            string a = args[i].Trim();
+            if (a.Length == 0) continue;
+            if (string.Equals(a, "--rebuild", StringComparison.OrdinalIgnoreCase)) rebuild = true;
+            else if (string.Equals(a, "--allow-missing-columns", StringComparison.OrdinalIgnoreCase)) allowMissingColumns = true;
+            else if (string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) settingsArg = args[++i];
+            else if (a.StartsWith("--")) badArg ??= a;   // 知らない切り替え（打ち間違いを黙って無視しないよう、ログを開いてからエラーにする）
+            else positional.Add(a);
         }
-        else if (args.Length > 0)
-        {
-            settingsArg = args[0];
-        }
+        var rebuildOrders = rebuild ? positional : new List<string>();
+        if (!rebuild && positional.Count > 0) settingsArg ??= positional[0];
 
         // settings.json の場所。指定が無ければ exe と同じフォルダ
         // （カレントフォルダではなく exe の場所にするのは、ショートカットやタスクスケジューラーから起動しても同じ設定を読むため）
@@ -70,6 +72,9 @@ internal static class Program
         try
         {
             var settings = LoadSettingsAndOpenLog(settingsPath);
+            if (badArg != null)
+                throw new InvalidOperationException(
+                    $"知らない引数です: {badArg}（使えるのは --rebuild、--allow-missing-columns、--settings パス）");
 
             // 二重起動の防止。ログを開いた後に行うので、「別の実行中」もログに残る
             runLock = TryLockRun();
@@ -82,6 +87,8 @@ internal static class Program
             // 再構成（受信フォルダは見ない。ロックは通常の処理と同じものを使い、同時に動かないようにする）
             if (rebuild)
             {
+                // 再構成は分割CSV に無い列をいつも前の値のままにするので、--allow-missing-columns は要らない
+                if (allowMissingColumns) Log("再構成では --allow-missing-columns は使いません（分割CSV に無い列は、いつも前の値のままにします）");
                 int failed = PlanRebuilder.Run(settings, SettingsLoader.GetEncoding(settings.CsvEncoding), rebuildOrders);
                 return failed == 0 ? 0 : 1;
             }
@@ -98,7 +105,9 @@ internal static class Program
             var encoding = SettingsLoader.GetEncoding(settings.CsvEncoding);
 
             // 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、使ったオーダー別フォルダ）
-            var ctx = new RunContext();
+            var ctx = new RunContext { AllowMissingColumns = allowMissingColumns };
+            if (allowMissingColumns)
+                Log("--allow-missing-columns: 受信 Excel に出力列が無くても取り込みます（無い列は入荷予定ファイルの値をそのままにします）");
             int errorCount = 0;
             foreach (var file in excelFiles)
             {
@@ -290,14 +299,14 @@ internal static class Program
         needed.AddRange(s.RowFilters.Select(f => f.Column));
         var missingCols = needed.Distinct().Where(c => source.IndexOf(c) < 0).ToList();
 
-        // AllowMissingColumns が true なら、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
+        // --allow-missing-columns のときは、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
         // 飛ばした列は分割CSV に入れず、入荷予定ファイルではその列を前の値のままにする（PlanMerger.Merge は、分割した表に無い列を変えない）
-        var skipped = s.AllowMissingColumns ? missingCols.Where(c => CanBeMissing(c, s)).ToList() : new List<string>();
+        var skipped = ctx.AllowMissingColumns ? missingCols.Where(c => CanBeMissing(c, s)).ToList() : new List<string>();
         var stillMissing = missingCols.Except(skipped).ToList();
         if (stillMissing.Count > 0)
             throw new InvalidOperationException(
                 $"Excelに列がありません: {string.Join(", ", stillMissing)}（見出し行は {s.HeaderRow} 行目として読んでいます）"
-                + (s.AllowMissingColumns ? "。オーダー番号・キー・オーダー名・抽出条件の列は、AllowMissingColumns が true でも必要です" : ""));
+                + (ctx.AllowMissingColumns ? "。オーダー番号・キー・オーダー名・抽出条件の列は、--allow-missing-columns でも必要です" : ""));
         if (skipped.Count > 0)
             Log($"[警告] Excelに列がありません: {string.Join(", ", skipped)}。この列は取り込まず、入荷予定ファイルの値をそのままにします（新しい行は空）");
         var outputColumns = s.OutputColumns.Where(c => !skipped.Contains(c)).ToList();
@@ -336,7 +345,7 @@ internal static class Program
     }
 
     /// <summary>
-    /// 受信 Excel に無くても取り込める列か（AllowMissingColumns が true のとき）。
+    /// 受信 Excel に無くても取り込める列か（--allow-missing-columns のとき）。
     /// </summary>
     /// <remarks>
     /// 出力する列（OutputColumns）のうち、オーダー番号の列・オーダー名の列・抽出条件の列でなく、

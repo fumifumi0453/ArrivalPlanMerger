@@ -15,7 +15,7 @@ namespace ArrivalPlanMerger;
 /// <list type="bullet">
 ///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、今回の受信ファイルに無かった行は「完納」</item>
 ///   <item>最終更新日: 行を追加・上書きした日時（内容が同じでも上書きしたら更新する）</item>
-///   <item>受信ファイルに無い列（手で追加した列、AllowMissingColumns で飛ばした列など）は、上書きしても元の値を残す</item>
+///   <item>受信ファイルに無い列（手で追加した列、--allow-missing-columns で飛ばした列など）は、上書きしても元の値を残す</item>
 /// </list>
 /// <para>行の照合は「キー列」（設定の KeyColumns。既定はオーダー番号と品番）の値で行う。
 /// 大文字・小文字と、値の前後の空白は区別しない。
@@ -329,7 +329,7 @@ internal static class PlanMerger
     /// OutputColumns の列（この順番）と、分割した表にあって OutputColumns に無い列。
     /// </summary>
     /// <remarks>
-    /// 分割した表の列ではなく OutputColumns で作るのは、受信 Excel に無い列を飛ばしたとき（AllowMissingColumns）や、
+    /// 分割した表の列ではなく OutputColumns で作るのは、受信 Excel に無い列を飛ばしたとき（--allow-missing-columns）や、
     /// その列が無い古い分割CSV から再構成したときにも、入荷予定ファイルにその列を作っておくため。
     /// 作っておかないと、後の受信ファイルにその列があっても「入荷予定ファイルに無い列」として取り込めない。
     /// </remarks>

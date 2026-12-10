@@ -24,7 +24,7 @@ namespace ArrivalPlanMerger;
 /// <para>今の仕様に合わせるところ</para>
 /// <list type="bullet">
 ///   <item>入荷予定ファイルの列は今の OutputColumns になる。OutputColumns に無い列は取り込まない。
-///         分割CSV に無い列は、その分割CSV では前の値のまま（新しい行は空。通常の処理で AllowMissingColumns が列を飛ばしたときと同じ）。
+///         分割CSV に無い列は、その分割CSV では前の値のまま（新しい行は空。通常の処理で --allow-missing-columns が列を飛ばしたときと同じ）。
 ///         例: 分納回数の列が無かったころの分割CSV は、分納回数が空白 = KeyBlankValues の「1」として照合される</item>
 ///   <item>値全体が「1.」のような最後に小数点だけが付いた整数は「1」に、米国形式の日付（12/4/2026）は今の形式（2026/12/4）にする
 ///         （以前の版が分割CSV に書いた値。今の版で受信 Excel を読んだときと同じ値になる）</item>

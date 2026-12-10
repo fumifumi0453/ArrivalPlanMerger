@@ -8,10 +8,6 @@
 
   // 分割CSVと入荷予定ファイルに残す列（この順番。OrderNoColumn と KeyColumns の列は必ず入れる）
   "OutputColumns": [ "オーダー番号", "品番", "品名", "数量", "入荷予定日", "分納回数" ],
-  // 受信 Excel に OutputColumns の列が無くても取り込むか（false なら、列が足りない受信ファイルはエラー）
-  //   true のとき、無い列は分割CSV に入れず、入荷予定ファイルではその列を前の値のままにする（新しい行は空）
-  //   オーダー番号の列・KeyBlankValues の無いキー列・オーダー名の列・RowFilters の列は、true でも必要
-  "AllowMissingColumns": false,
   "OrderNoColumn": "オーダー番号",
   // オーダー名の列（フォルダ名に使う。OutputColumns に無くてもよい。"" ならオーダー番号だけ）
   "OrderNameColumn": "オーダー名",

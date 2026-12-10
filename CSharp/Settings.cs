@@ -54,24 +54,6 @@ public sealed class Settings
     public List<string> OutputColumns { get; set; } = new();
 
     /// <summary>
-    /// 受信 Excel に OutputColumns の列が無くても取り込むか。false（既定）なら、列が足りない受信ファイルはエラーにする。
-    /// </summary>
-    /// <remarks>
-    /// <para>true のとき、受信 Excel に無い列は分割CSV に入れず、入荷予定ファイルではその列を前の値のままにする
-    /// （上書きした行も、その列は変えない。新しく追加した行は空。新しく作る入荷予定ファイルには、OutputColumns の列をすべて作る）。
-    /// 空で上書きすると、入荷予定ファイルの値が消えてしまうため。</para>
-    /// <para>例: 分納回数の列が無い受信ファイルは、分納回数が空白（KeyBlankValues の「1」）として照合する。</para>
-    /// <para>次の列は true でも必要（無ければ今までどおりエラー）。</para>
-    /// <list type="bullet">
-    ///   <item>オーダー番号の列（OrderNoColumn）: ファイルを分けられないため</item>
-    ///   <item>KeyBlankValues を決めていないキー列（例: 品番）: どの行も照合できず、入荷予定ファイルの全行が「完納」になってしまうため</item>
-    ///   <item>オーダー名の列（OrderNameColumn）: フォルダ名からオーダー名が消えてしまうため</item>
-    ///   <item>抽出条件（RowFilters）の列: 取り込まないはずの行まで取り込んでしまうため</item>
-    /// </list>
-    /// </remarks>
-    public bool AllowMissingColumns { get; set; }
-
-    /// <summary>
     /// オーダー番号の列名。この列の値ごとに分割CSVとオーダー別フォルダを分ける。値が空の行は読み飛ばす。
     /// OutputColumns にも入れること（入荷予定ファイルで別のオーダーの行と見分けるため。無いと起動時にエラー）。
     /// </summary>

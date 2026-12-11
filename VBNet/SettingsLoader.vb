@@ -126,6 +126,12 @@ Friend Module SettingsLoader
         ' 値が空白だと「空白は空白として照合」になり、書いた意味が無い（空白の行は今までどおり取り込まれない）
         Dim blankEmpty = s.KeyBlankValues.Where(Function(kv) String.IsNullOrWhiteSpace(kv.Value)).Select(Function(kv) kv.Key).ToList()
         require(blankEmpty.Count = 0, $"KeyBlankValues の値が空です: {String.Join(", ", blankEmpty)}")
+        ' 手配情報の列の写し方（--tehai）。列名が空だと写せず、写し先が重なるとどちらの値が入るか分からない
+        require(s.TehaiColumnMap.All(Function(kv) Not String.IsNullOrWhiteSpace(kv.Key) AndAlso Not String.IsNullOrWhiteSpace(kv.Value)),
+            "TehaiColumnMap に空の列名があります。")
+        Dim mapDupTargets = s.TehaiColumnMap.Values.Where(Function(v) Not String.IsNullOrWhiteSpace(v)) _
+            .GroupBy(Function(v) v).Where(Function(g) g.Count() > 1).Select(Function(g) g.Key).ToList()
+        require(mapDupTargets.Count = 0, $"TehaiColumnMap の写し先が重なっています: {String.Join(", ", mapDupTargets)}")
 
         ' フォルダ名の形式。{order} が無い、または {name} より後ろにあると、オーダーフォルダの照合ができない
         ' （既存フォルダは「フォルダ名の先頭がオーダー番号で決まる部分と一致するか」で探すため）

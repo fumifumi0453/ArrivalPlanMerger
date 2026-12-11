@@ -19,6 +19,17 @@
     { "Column": "区分", "Operator": "In", "Values": [ "入荷", "追加" ] }
   ],
 
+  // 手配情報をマージ（--tehai、手配情報をマージ.bat）のときだけ使う設定。通常の処理と再構成では使わない
+  // TehaiColumnMap: 手配情報の列の値を、別の列に写してから取り込む（"手配情報の列": "写し先の列"）
+  //   写し先の列が手配情報にあれば、その列の値を上書きする。無ければ列を足す
+  //   例: { "手配個数": "数量" } なら、手配個数の値を数量の列に入れて取り込む
+  //   入荷予定ファイルへのマージは今までどおり（入荷予定ファイルの値を優先し、空のセルだけ埋める）
+  "TehaiColumnMap": {},
+  // TehaiRowFilters: 手配情報で残す行の条件（書き方は RowFilters と同じ）。null なら RowFilters を使う
+  //   TehaiColumnMap で写した後の表で判定する（写し元・写し先のどちらの列名でも書ける）
+  //   例: [ { "Column": "手配個数", "Operator": "NotEmpty" } ]
+  "TehaiRowFilters": null,
+
   "OrderRootFolder": "オーダー",
   "CreateOrderFolderIfMissing": true,
   // オーダー別フォルダ名。{order} = オーダー番号, {name} = オーダー名

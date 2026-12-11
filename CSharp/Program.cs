@@ -48,7 +48,7 @@ internal static class Program
 
         // 引数を読む。-- で始まるものは切り替え（順番は自由。大文字・小文字は区別しない）、それ以外は位置の引数
         //   --rebuild                再構成（位置の引数は、作り直すオーダー番号）
-        //   --tehai                  手配情報モード。受信フォルダの Excel を手配情報として読む（通常の処理だけ）
+        //   --tehai                  手配情報をマージ。受信フォルダの Excel を手配情報として読む（通常の処理だけ）
         //   --settings パス          settings.json のパス
         // 通常の処理では、位置の引数の1つ目が settings.json のパス（今までどおり）
         bool rebuild = false, tehai = false;
@@ -110,7 +110,13 @@ internal static class Program
             // 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、使ったオーダー別フォルダ）
             var ctx = new RunContext { TehaiMode = tehai };
             if (tehai)
-                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にし、もう「完納」の行は「完納」のままにします。フォルダ名は変えません）");
+            {
+                Log("手配情報をマージ（--tehai）: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にし、もう「完納」の行は「完納」のままにします。フォルダ名は変えません）");
+                if (settings.TehaiColumnMap.Count > 0)
+                    Log($"手配情報の列の値を写します: {string.Join(", ", settings.TehaiColumnMap.Select(kv => $"{kv.Key} → {kv.Value}"))}");
+                if (settings.TehaiRowFilters != null)
+                    Log($"抽出条件は TehaiRowFilters を使います（{settings.TehaiRowFilters.Count} 件）");
+            }
             int errorCount = 0;
             foreach (var file in excelFiles)
             {
@@ -294,17 +300,31 @@ internal static class Program
             return;
         }
 
+        // 手配情報をマージ（--tehai）のときは、TehaiColumnMap の列の値を写してから扱う（例: 手配個数 → 納品個数）
+        // 写し元の列が無ければ、この手配情報はエラー（写し先の列が空のまま取り込まれないように）
+        if (ctx.TehaiMode && s.TehaiColumnMap.Count > 0)
+        {
+            var mapMissing = s.TehaiColumnMap.Keys.Where(c => source.IndexOf(c) < 0).ToList();
+            if (mapMissing.Count > 0)
+                throw new InvalidOperationException(
+                    $"Excelに列がありません: {string.Join(", ", mapMissing)}（TehaiColumnMap の写し元の列。見出し行は {s.HeaderRow} 行目として読んでいます）");
+            source = InputExcel.CopyColumns(source, s.TehaiColumnMap);
+        }
+
+        // 抽出条件。手配情報をマージ（--tehai）で TehaiRowFilters があれば、RowFilters の代わりにそれを使う
+        var filters = s.ActiveRowFilters(ctx.TehaiMode);
+
         // 必要な列がそろっているか、フォルダを作ったり名前を変えたりする前に確認する
         // （途中で列が足りないと分かると、それまでに作ったフォルダなどを元に戻す手間が増えるため、最初にまとめて確認する）
         //   必要な列 = 出力する列 + オーダー番号の列 + オーダー名の列（指定があれば）+ 抽出条件に使う列
         var needed = new List<string>(s.OutputColumns) { s.OrderNoColumn };
         if (!string.IsNullOrWhiteSpace(s.OrderNameColumn)) needed.Add(s.OrderNameColumn);
-        needed.AddRange(s.RowFilters.Select(f => f.Column));
+        needed.AddRange(filters.Select(f => f.Column));
         var missingCols = needed.Distinct().Where(c => source.IndexOf(c) < 0).ToList();
 
-        // 手配情報モード（--tehai）のときは、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
+        // 手配情報をマージ（--tehai）のときは、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
         // 飛ばした列は分割CSV に入れず、入荷予定ファイルではその列を前の値のままにする（PlanMerger.Merge は、分割した表に無い列を変えない）
-        var skipped = ctx.TehaiMode ? missingCols.Where(c => CanBeMissing(c, s)).ToList() : new List<string>();
+        var skipped = ctx.TehaiMode ? missingCols.Where(c => CanBeMissing(c, s, filters)).ToList() : new List<string>();
         var stillMissing = missingCols.Except(skipped).ToList();
         if (stillMissing.Count > 0)
             throw new InvalidOperationException(
@@ -315,7 +335,7 @@ internal static class Program
         var outputColumns = s.OutputColumns.Where(c => !skipped.Contains(c)).ToList();
 
         // ③ 必要な行だけ抜き出す（条件は元の全列で判定するので、残さない列でも絞り込める）
-        var filtered = InputExcel.FilterRows(source, s.RowFilters);
+        var filtered = InputExcel.FilterRows(source, filters);
         Log($"行の抽出: {source.Rows.Count} 行 → {filtered.Rows.Count} 行");
 
         // ④ オーダー番号でファイルを分ける（オーダー名は残さない列でも使えるよう、元の全列で分ける）
@@ -348,18 +368,21 @@ internal static class Program
     }
 
     /// <summary>
-    /// 受信 Excel に無くても取り込める列か（手配情報モード --tehai のとき）。
+    /// 受信 Excel に無くても取り込める列か（手配情報をマージ --tehai のとき）。
     /// </summary>
     /// <remarks>
     /// 出力する列（OutputColumns）のうち、オーダー番号の列・オーダー名の列・抽出条件の列でなく、
     /// キー列なら KeyBlankValues を決めてある列（空白を決めた値として照合できる列）だけ。
     /// キー列が無いとどの行も照合できず、入荷予定ファイルの全行が「完納」になってしまう。
     /// </remarks>
-    private static bool CanBeMissing(string column, Settings s) =>
+    /// <param name="column">Excel に無かった列</param>
+    /// <param name="s">設定</param>
+    /// <param name="filters">使う抽出条件（TehaiRowFilters があればそれ）</param>
+    private static bool CanBeMissing(string column, Settings s, List<RowFilter> filters) =>
         s.OutputColumns.Contains(column)
         && column != s.OrderNoColumn
         && column != s.OrderNameColumn
-        && !s.RowFilters.Any(f => f.Column == column)
+        && !filters.Any(f => f.Column == column)
         && (!s.KeyColumns.Contains(column) || s.KeyBlankValues.ContainsKey(column));
 
     /// <summary>
@@ -443,7 +466,7 @@ internal static class Program
     ///   <item>エラーがあった（失敗した受信ファイルに載っていたオーダーが、来なかったように見える）</item>
     ///   <item>分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など。全オーダーが完納になってしまう）</item>
     /// </list>
-    /// <para>設定の CompleteMissingOrders が false のとき、手配情報モード（--tehai）のときは何もしない。</para>
+    /// <para>設定の CompleteMissingOrders が false のとき、手配情報をマージ（--tehai）のときは何もしない。</para>
     /// </remarks>
     /// <param name="s">設定</param>
     /// <param name="ctx">実行全体で共有する情報（今回分割ファイルを作ったフォルダ）</param>

@@ -73,6 +73,43 @@ public sealed class Settings
     public List<RowFilter> RowFilters { get; set; } = new();
 
     // ----------------------------------------------------------------
+    // 手配情報をマージ（--tehai）のときだけ使う設定
+    // ----------------------------------------------------------------
+
+    /// <summary>
+    /// 手配情報をマージ（--tehai）のとき、手配情報の列の値を別の列に写してから取り込む（手配情報の列名 → 写し先の列名）。
+    /// </summary>
+    /// <remarks>
+    /// <para>例: <c>{ "手配個数": "納品個数" }</c> なら、手配情報の手配個数の値を納品個数の列に入れて取り込む
+    /// （手配情報には納品個数の列が無い、または空のため）。</para>
+    /// <para>写し先の列が手配情報にあれば、その列の値を上書きする（写し元が空のセルは空になる）。無ければ列を足す。
+    /// 写し元の列も残るので、<see cref="TehaiRowFilters"/> にはどちらの列名も書ける。</para>
+    /// <para>写すのは手配情報の値だけ。入荷予定ファイルへのマージは今までどおり
+    /// （今の入荷予定ファイルの値を優先し、入荷予定ファイルの空のセルだけ埋める）。</para>
+    /// <para>写し元の列が手配情報に無ければ、その手配情報はエラー。写し先が重なるのは起動時にエラー。</para>
+    /// <para>通常の処理と再構成（--rebuild）では使わない。</para>
+    /// </remarks>
+    public Dictionary<string, string> TehaiColumnMap { get; set; } = new();
+
+    /// <summary>
+    /// 手配情報をマージ（--tehai）のときに残す行の条件。書き方は <see cref="RowFilters"/> と同じ。
+    /// null（settings.json に書かない、または null）なら RowFilters を使う。[] なら全行を残す。
+    /// </summary>
+    /// <remarks>
+    /// <para>手配情報は受信ファイルと列が違うので、別の列で絞り込めるようにする
+    /// （例: 受信ファイルは「納品個数が空でない行」、手配情報は「手配個数が空でない行」）。</para>
+    /// <para><see cref="TehaiColumnMap"/> で値を写した後の表で判定する。</para>
+    /// </remarks>
+    public List<RowFilter>? TehaiRowFilters { get; set; }
+
+    /// <summary>
+    /// 使う抽出条件。手配情報をマージ（--tehai）で <see cref="TehaiRowFilters"/> があればそれ、それ以外は <see cref="RowFilters"/>。
+    /// </summary>
+    /// <param name="tehaiMode">手配情報をマージ（--tehai）のとき true</param>
+    internal List<RowFilter> ActiveRowFilters(bool tehaiMode) =>
+        tehaiMode && TehaiRowFilters != null ? TehaiRowFilters : RowFilters;
+
+    // ----------------------------------------------------------------
     // オーダー別フォルダ
     // ----------------------------------------------------------------
 

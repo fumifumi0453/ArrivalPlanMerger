@@ -128,6 +128,12 @@ internal static class SettingsLoader
         // 値が空白だと「空白は空白として照合」になり、書いた意味が無い（空白の行は今までどおり取り込まれない）
         var blankEmpty = s.KeyBlankValues.Where(kv => string.IsNullOrWhiteSpace(kv.Value)).Select(kv => kv.Key).ToList();
         Require(blankEmpty.Count == 0, $"KeyBlankValues の値が空です: {string.Join(", ", blankEmpty)}");
+        // 手配情報の列の写し方（--tehai）。列名が空だと写せず、写し先が重なるとどちらの値が入るか分からない
+        Require(s.TehaiColumnMap.All(kv => !string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value)),
+            "TehaiColumnMap に空の列名があります。");
+        var mapDupTargets = s.TehaiColumnMap.Values.Where(v => !string.IsNullOrWhiteSpace(v))
+            .GroupBy(v => v).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
+        Require(mapDupTargets.Count == 0, $"TehaiColumnMap の写し先が重なっています: {string.Join(", ", mapDupTargets)}");
 
         // フォルダ名の形式。{order} が無い、または {name} より後ろにあると、オーダーフォルダの照合ができない
         // （既存フォルダは「フォルダ名の先頭がオーダー番号で決まる部分と一致するか」で探すため）

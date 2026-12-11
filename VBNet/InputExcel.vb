@@ -97,6 +97,51 @@ Friend Module InputExcel
     Private ReadOnly TrailingDecimalPoint As New Regex("(?<=[0-9])\.(?=\s*$)", RegexOptions.CultureInvariant)
 
     ''' <summary>
+    ''' 列の値を別の列に写す（手配情報をマージ --tehai の TehaiColumnMap。例: 手配個数 → 納品個数）。
+    ''' </summary>
+    ''' <remarks>
+    ''' <para>写し先の列があればその列の値を上書きし、無ければ最後に列を足す。写し元の列はそのまま残す。</para>
+    ''' <para>どの写し先にも、写す前の値を写す（<c>{ "A": "B", "B": "A" }</c> なら A と B の値が入れ替わる）。</para>
+    ''' <para>行の列数が足りない（写し元のセルが無い）ときは、空文字を写す。</para>
+    ''' </remarks>
+    ''' <param name="src">元の表</param>
+    ''' <param name="map">写し元の列名 → 写し先の列名</param>
+    ''' <returns>値を写した新しい表。写すものが無ければ元の表をそのまま返す</returns>
+    ''' <exception cref="InvalidOperationException">写し元の列が表に無いとき</exception>
+    Friend Function CopyColumns(src As Table, map As IReadOnlyDictionary(Of String, String)) As Table
+        If map.Count = 0 Then Return src
+        Dim missing As List(Of String) = map.Keys.Where(Function(c) src.IndexOf(c) < 0).ToList()
+        If missing.Count > 0 Then
+            Throw New InvalidOperationException($"Excelに列がありません: {String.Join(", ", missing)}（TehaiColumnMap の写し元の列）")
+        End If
+
+        Dim dst As New Table()
+        dst.Header.AddRange(src.Header)
+        ' （写し元の位置, 写し先の位置）。写し先の列が無ければ最後に足す
+        Dim pairs As New List(Of (FromIdx As Integer, ToIdx As Integer))()
+        For Each kv In map
+            Dim toIdx As Integer = dst.IndexOf(kv.Value)
+            If toIdx < 0 Then
+                dst.Header.Add(kv.Value)
+                toIdx = dst.Header.Count - 1
+            End If
+            pairs.Add((src.IndexOf(kv.Key), toIdx))
+        Next
+
+        For Each row In src.Rows
+            Dim r As New List(Of String)(row)
+            While r.Count < dst.Header.Count
+                r.Add("")
+            End While
+            For Each p In pairs
+                r(p.ToIdx) = If(p.FromIdx < row.Count, row(p.FromIdx), "")   ' 写す前の行（row）から写す
+            Next
+            dst.Rows.Add(r)
+        Next
+        Return dst
+    End Function
+
+    ''' <summary>
     ''' ③ 抽出条件（RowFilters）をすべて満たす行だけを残す。
     ''' </summary>
     ''' <remarks>

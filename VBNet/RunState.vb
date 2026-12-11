@@ -126,7 +126,7 @@ End Class
 ''' </summary>
 Public NotInheritable Class RunContext
     ''' <summary>
-    ''' 手配情報モード（引数 --tehai）。受信フォルダの Excel を、受信ファイルではなく手配情報として読む。
+    ''' 手配情報をマージ（引数 --tehai）。受信フォルダの Excel を、受信ファイルではなく手配情報として読む。
     ''' </summary>
     ''' <remarks>
     ''' <para>受信ファイルを長い間受け取れず、入荷予定ファイルの更新が空いてしまったときに、

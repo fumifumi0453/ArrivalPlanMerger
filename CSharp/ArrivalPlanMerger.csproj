@@ -25,8 +25,8 @@
     <None Update="再構成.bat">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- 手配情報モードを、確認してから実行するバッチ（README の「手配情報モード」を参照） -->
-    <None Update="強制実行.bat">
+    <!-- 手配情報をマージを、確認してから実行するバッチ（README の「手配情報をマージ」を参照） -->
+    <None Update="手配情報をマージ.bat">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

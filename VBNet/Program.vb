@@ -44,7 +44,7 @@ Friend Module Program
 
         ' 引数を読む。-- で始まるものは切り替え（順番は自由。大文字・小文字は区別しない）、それ以外は位置の引数
         '   --rebuild                再構成（位置の引数は、作り直すオーダー番号）
-        '   --tehai                  手配情報モード。受信フォルダの Excel を手配情報として読む（通常の処理だけ）
+        '   --tehai                  手配情報をマージ。受信フォルダの Excel を手配情報として読む（通常の処理だけ）
         '   --settings パス          settings.json のパス
         ' 通常の処理では、位置の引数の1つ目が settings.json のパス（今までどおり）
         Dim rebuild As Boolean = False, tehai As Boolean = False
@@ -113,7 +113,13 @@ Friend Module Program
             ' 受信 Excel をまたいで覚えておく情報（今回分割ファイルを作ったフォルダ、使ったオーダー別フォルダ）
             Dim ctx As New RunContext With {.TehaiMode = tehai}
             If tehai Then
-                Log("--tehai: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にし、もう「完納」の行は「完納」のままにします。フォルダ名は変えません）")
+                Log("手配情報をマージ（--tehai）: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にし、もう「完納」の行は「完納」のままにします。フォルダ名は変えません）")
+                If appSettings.TehaiColumnMap.Count > 0 Then
+                    Log($"手配情報の列の値を写します: {String.Join(", ", appSettings.TehaiColumnMap.Select(Function(kv) $"{kv.Key} → {kv.Value}"))}")
+                End If
+                If appSettings.TehaiRowFilters IsNot Nothing Then
+                    Log($"抽出条件は TehaiRowFilters を使います（{appSettings.TehaiRowFilters.Count} 件）")
+                End If
             End If
             Dim errorCount As Integer = 0
             For Each excelFile In excelFiles
@@ -284,18 +290,32 @@ Friend Module Program
             Return
         End If
 
+        ' 手配情報をマージ（--tehai）のときは、TehaiColumnMap の列の値を写してから扱う（例: 手配個数 → 納品個数）
+        ' 写し元の列が無ければ、この手配情報はエラー（写し先の列が空のまま取り込まれないように）
+        If ctx.TehaiMode AndAlso s.TehaiColumnMap.Count > 0 Then
+            Dim mapMissing As List(Of String) = s.TehaiColumnMap.Keys.Where(Function(c) source.IndexOf(c) < 0).ToList()
+            If mapMissing.Count > 0 Then
+                Throw New InvalidOperationException(
+                    $"Excelに列がありません: {String.Join(", ", mapMissing)}（TehaiColumnMap の写し元の列。見出し行は {s.HeaderRow} 行目として読んでいます）")
+            End If
+            source = InputExcel.CopyColumns(source, s.TehaiColumnMap)
+        End If
+
+        ' 抽出条件。手配情報をマージ（--tehai）で TehaiRowFilters があれば、RowFilters の代わりにそれを使う
+        Dim filters As List(Of RowFilter) = s.ActiveRowFilters(ctx.TehaiMode)
+
         ' 必要な列がそろっているか、フォルダを作ったり名前を変えたりする前に確認する
         ' （途中で列が足りないと分かると、それまでに作ったフォルダなどを元に戻す手間が増えるため、最初にまとめて確認する）
         '   必要な列 = 出力する列 + オーダー番号の列 + オーダー名の列（指定があれば）+ 抽出条件に使う列
         Dim needed As New List(Of String)(s.OutputColumns) From {s.OrderNoColumn}
         If Not String.IsNullOrWhiteSpace(s.OrderNameColumn) Then needed.Add(s.OrderNameColumn)
-        needed.AddRange(s.RowFilters.Select(Function(f) f.Column))
+        needed.AddRange(filters.Select(Function(f) f.Column))
         Dim missingCols As List(Of String) = needed.Distinct().Where(Function(c) source.IndexOf(c) < 0).ToList()
 
-        ' 手配情報モード（--tehai）のときは、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
+        ' 手配情報をマージ（--tehai）のときは、出力する列のうち無くても取り込める列（CanBeMissing）は飛ばして続ける
         ' 飛ばした列は分割CSV に入れず、入荷予定ファイルではその列を前の値のままにする（PlanMerger.Merge は、分割した表に無い列を変えない）
         Dim skipped As List(Of String) = If(ctx.TehaiMode,
-            missingCols.Where(Function(c) CanBeMissing(c, s)).ToList(),
+            missingCols.Where(Function(c) CanBeMissing(c, s, filters)).ToList(),
             New List(Of String)())
         Dim stillMissing As List(Of String) = missingCols.Except(skipped).ToList()
         If stillMissing.Count > 0 Then
@@ -309,7 +329,7 @@ Friend Module Program
         Dim outputColumns As List(Of String) = s.OutputColumns.Where(Function(c) Not skipped.Contains(c)).ToList()
 
         ' ③ 必要な行だけ抜き出す（条件は元の全列で判定するので、残さない列でも絞り込める）
-        Dim filtered As Table = InputExcel.FilterRows(source, s.RowFilters)
+        Dim filtered As Table = InputExcel.FilterRows(source, filters)
         Log($"行の抽出: {source.Rows.Count} 行 → {filtered.Rows.Count} 行")
 
         ' ④ オーダー番号でファイルを分ける（オーダー名は残さない列でも使えるよう、元の全列で分ける）
@@ -341,18 +361,21 @@ Friend Module Program
     End Sub
 
     ''' <summary>
-    ''' 受信 Excel に無くても取り込める列か（手配情報モード --tehai のとき）。
+    ''' 受信 Excel に無くても取り込める列か（手配情報をマージ --tehai のとき）。
     ''' </summary>
     ''' <remarks>
     ''' 出力する列（OutputColumns）のうち、オーダー番号の列・オーダー名の列・抽出条件の列でなく、
     ''' キー列なら KeyBlankValues を決めてある列（空白を決めた値として照合できる列）だけ。
     ''' キー列が無いとどの行も照合できず、入荷予定ファイルの全行が「完納」になってしまう。
     ''' </remarks>
-    Private Function CanBeMissing(column As String, s As Settings) As Boolean
+    ''' <param name="column">Excel に無かった列</param>
+    ''' <param name="s">設定</param>
+    ''' <param name="filters">使う抽出条件（TehaiRowFilters があればそれ）</param>
+    Private Function CanBeMissing(column As String, s As Settings, filters As List(Of RowFilter)) As Boolean
         Return s.OutputColumns.Contains(column) _
             AndAlso Not String.Equals(column, s.OrderNoColumn, StringComparison.Ordinal) _
             AndAlso Not String.Equals(column, s.OrderNameColumn, StringComparison.Ordinal) _
-            AndAlso Not s.RowFilters.Any(Function(f) String.Equals(f.Column, column, StringComparison.Ordinal)) _
+            AndAlso Not filters.Any(Function(f) String.Equals(f.Column, column, StringComparison.Ordinal)) _
             AndAlso (Not s.KeyColumns.Contains(column) OrElse s.KeyBlankValues.ContainsKey(column))
     End Function
 
@@ -437,7 +460,7 @@ Friend Module Program
     '''   <item>エラーがあった（失敗した受信ファイルに載っていたオーダーが、来なかったように見える）</item>
     '''   <item>分割ファイルが1件も作られなかった（受信ファイルが空、抽出条件に合う行が無い など。全オーダーが完納になってしまう）</item>
     ''' </list>
-    ''' <para>設定の CompleteMissingOrders が false のとき、手配情報モード（--tehai）のときは何もしない。</para>
+    ''' <para>設定の CompleteMissingOrders が false のとき、手配情報をマージ（--tehai）のときは何もしない。</para>
     ''' </remarks>
     ''' <param name="s">設定</param>
     ''' <param name="ctx">実行全体で共有する情報（今回分割ファイルを作ったフォルダ）</param>

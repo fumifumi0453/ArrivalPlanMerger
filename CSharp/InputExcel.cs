@@ -96,6 +96,51 @@ internal static class InputExcel
     private static readonly Regex TrailingDecimalPoint = new(@"(?<=[0-9])\.(?=\s*$)", RegexOptions.CultureInvariant);
 
     /// <summary>
+    /// 列の値を別の列に写す（手配情報をマージ --tehai の TehaiColumnMap。例: 手配個数 → 納品個数）。
+    /// </summary>
+    /// <remarks>
+    /// <para>写し先の列があればその列の値を上書きし、無ければ最後に列を足す。写し元の列はそのまま残す。</para>
+    /// <para>どの写し先にも、写す前の値を写す（<c>{ "A": "B", "B": "A" }</c> なら A と B の値が入れ替わる）。</para>
+    /// <para>行の列数が足りない（写し元のセルが無い）ときは、空文字を写す。</para>
+    /// </remarks>
+    /// <param name="src">元の表</param>
+    /// <param name="map">写し元の列名 → 写し先の列名</param>
+    /// <returns>値を写した新しい表。写すものが無ければ元の表をそのまま返す</returns>
+    /// <exception cref="InvalidOperationException">写し元の列が表に無いとき</exception>
+    internal static Table CopyColumns(Table src, IReadOnlyDictionary<string, string> map)
+    {
+        if (map.Count == 0) return src;
+        var missing = map.Keys.Where(c => src.IndexOf(c) < 0).ToList();
+        if (missing.Count > 0)
+            throw new InvalidOperationException($"Excelに列がありません: {string.Join(", ", missing)}（TehaiColumnMap の写し元の列）");
+
+        var dst = new Table();
+        dst.Header.AddRange(src.Header);
+        // （写し元の位置, 写し先の位置）。写し先の列が無ければ最後に足す
+        var pairs = new List<(int From, int To)>();
+        foreach (var (from, to) in map)
+        {
+            int toIdx = dst.IndexOf(to);
+            if (toIdx < 0)
+            {
+                dst.Header.Add(to);
+                toIdx = dst.Header.Count - 1;
+            }
+            pairs.Add((src.IndexOf(from), toIdx));
+        }
+
+        foreach (var row in src.Rows)
+        {
+            var r = new List<string>(row);
+            while (r.Count < dst.Header.Count) r.Add("");
+            foreach (var (from, to) in pairs)
+                r[to] = from < row.Count ? row[from] : "";   // 写す前の行（row）から写す
+            dst.Rows.Add(r);
+        }
+        return dst;
+    }
+
+    /// <summary>
     /// ③ 抽出条件（RowFilters）をすべて満たす行だけを残す。
     /// </summary>
     /// <remarks>

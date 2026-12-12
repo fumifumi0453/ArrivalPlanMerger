@@ -111,7 +111,7 @@ internal static class Program
             var ctx = new RunContext { TehaiMode = tehai };
             if (tehai)
             {
-                Log("手配情報をマージ（--tehai）: 受信フォルダの Excel を手配情報として読みます（今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけ。追加した行は入荷済みとして「完納」にし、もう「完納」の行は「完納」のままにします。フォルダ名は変えません）");
+                Log("手配情報をマージ（--tehai）: 受信フォルダの Excel を手配情報として読みます（入荷予定ファイルに無い行を追加するだけで、既にある行は値も状態も変えません。追加した行は入荷済みとして「完納」にします。フォルダ名は変えません）");
                 if (settings.TehaiColumnMap.Count > 0)
                     Log($"手配情報の列の値を写します: {string.Join(", ", settings.TehaiColumnMap.Select(kv => $"{kv.Key} → {kv.Value}"))}");
                 if (settings.TehaiRowFilters != null)
@@ -429,10 +429,10 @@ internal static class Program
                 changes.PlanOriginals[planPath] = File.Exists(planPath) ? FileUtil.ReadAllBytesShared(planPath) : null;
 
             // 状態の列（新規・空・完納）は、この受信ファイルの内容だけで決める（受信ファイルが複数あっても、1つずつ判定する）
-            // 手配情報（--tehai）のときは、今の入荷予定ファイルの値を優先し、無い行の追加と空のセルを埋めるだけにする
-            var (added, updated) = PlanMerger.Merge(planPath, order, part, s, enc, changes, fillOnly: ctx.TehaiMode);
+            // 手配情報（--tehai）のときは、入荷予定ファイルに無い行を追加するだけ（既にある行は変えない。手配の後で分納になることがあるため）
+            var (added, updated) = PlanMerger.Merge(planPath, order, part, s, enc, changes, addOnly: ctx.TehaiMode);
             Log(ctx.TehaiMode
-                ? $"オーダー {order}（手配情報）: 追加 {added} 行（完納） / 空のセルを埋めた {updated} 行"
+                ? $"オーダー {order}（手配情報）: 追加 {added} 行（完納）"
                 : $"オーダー {order}: 追加 {added} 行 / 上書き {updated} 行");
 
             // ⑦ マージに使った新しいファイルをオールドフォルダに移動する

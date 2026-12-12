@@ -13,7 +13,7 @@ namespace ArrivalPlanMerger;
 ///   状態 | オーダー番号 | 品番 | 品名 | 数量 | 入荷予定日 | 最終更新日 | （手で追加した列など）
 /// </code>
 /// <list type="bullet">
-///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、今回の受信ファイルに無かった行は「完納」（手配情報 --tehai で追加した行は、入荷済みの行なので「完納」）</item>
+///   <item>状態: 先頭の列。追加した行は「新規」、上書きした行は空、今回の受信ファイルに無かった行は「完納」（手配情報 --tehai で追加した行は、入荷済みの行なので「完納」。手配情報では、既存の行は状態も含めて変えない）</item>
 ///   <item>最終更新日: 行を追加・上書きした日時（内容が同じでも上書きしたら更新する）</item>
 ///   <item>受信ファイルに無い列（手で追加した列、手配情報 --tehai で飛ばした列など）は、上書きしても元の値を残す</item>
 /// </list>
@@ -48,17 +48,16 @@ internal static class PlanMerger
     /// 追加・上書きした行の最終更新日に入れる日時。省略したら今の日時。
     /// 再構成（<see cref="PlanRebuilder"/>）で、分割CSV を作った日時を入れるのに使う
     /// </param>
-    /// <param name="fillOnly">
-    /// true なら、今の入荷予定ファイルの値を優先する（手配情報 --tehai）。同じキーの行は上書きせず、空のセルだけ incoming の値で埋める。
-    /// 最終更新日は、セルを埋めた行だけ更新する。
-    /// 状態の列は、増えた行を「完納」にする（手配情報にしか無い行は、もう入荷して受信ファイルから消えた行のため）。
-    /// 有る行は空。ただし、もう「完納」になっている行は「完納」のまま（手配情報には入荷済みの行も載っているため）。
-    /// 無い行は「完納」（false のときと同じ）
+    /// <param name="addOnly">
+    /// true なら、入荷予定ファイルに無い行を追加するだけ（手配情報 --tehai）。入荷予定ファイルに既にある行は、値・状態・最終更新日とも変えない
+    /// （手配の後で分納になることがあり、手配情報の値や分納回数が今の行と合わないことがあるため）。
+    /// 追加した行の状態は「完納」（手配情報にしか無い行は、もう入荷して受信ファイルから消えた行のため）。
+    /// 手配情報の中に同じキーの行が複数あるときは、先の行だけを追加する
     /// </param>
-    /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える。fillOnly のときは、空のセルを埋めた行数）</returns>
+    /// <returns>追加した行数と、上書きした行数（上書きは受信ファイルの行数で数える。addOnly のときは常に 0）</returns>
     /// <exception cref="InvalidOperationException">キー列が入荷予定ファイルに無いとき、別のオーダーの行があるときなど</exception>
     internal static (int added, int updated) Merge(string planPath, string order, Table incoming, Settings s, Encoding enc,
-                                                          FileChanges changes, DateTime? updatedAt = null, bool fillOnly = false)
+                                                          FileChanges changes, DateTime? updatedAt = null, bool addOnly = false)
     {
         // 1. 入荷予定ファイルを読む
         Table plan;
@@ -241,46 +240,25 @@ internal static class PlanMerger
 
             if (index.TryGetValue(key, out var targets))
             {
-                if (fillOnly)
+                // 手配情報（--tehai）: 既にある行は何も変えない（同じ手配情報の中で先に追加した行も、先の行のまま残す）
+                if (addOnly) continue;
+
+                // 内容が同じでも上書きし、最終更新日を更新する
+                // 新しいファイルに無い列（状態・最終更新日・手で追加した列）は元の値を残す
+                foreach (int t in targets)
                 {
-                    // 手配情報（--tehai）: 今の入荷予定ファイルの値を優先する。空のセルだけ手配情報の値で埋める
-                    // 最終更新日は、埋めた行だけ更新する（何も変えない行は、受信ファイルで更新した日時のまま残す）
-                    bool filledAny = false;
-                    foreach (int t in targets)
-                    {
-                        var old = plan.Rows[t];
-                        bool filled = false;
-                        for (int c = 0; c < old.Count; c++)
-                        {
-                            if (map[c] >= 0 && string.IsNullOrWhiteSpace(old[c]) && !string.IsNullOrWhiteSpace(row[c]))
-                            {
-                                old[c] = row[c];
-                                filled = true;
-                            }
-                        }
-                        if (filled) { old[lastUpdatedIdx] = now; filledAny = true; }
-                    }
-                    if (filledAny) updated++;
+                    var old = plan.Rows[t];
+                    var newRow = new List<string>(row);
+                    for (int c = 0; c < newRow.Count; c++)
+                        if (map[c] < 0) newRow[c] = old[c];
+                    newRow[lastUpdatedIdx] = now;
+                    plan.Rows[t] = newRow;
                 }
-                else
-                {
-                    // 内容が同じでも上書きし、最終更新日を更新する
-                    // 新しいファイルに無い列（状態・最終更新日・手で追加した列）は元の値を残す
-                    foreach (int t in targets)
-                    {
-                        var old = plan.Rows[t];
-                        var newRow = new List<string>(row);
-                        for (int c = 0; c < newRow.Count; c++)
-                            if (map[c] < 0) newRow[c] = old[c];
-                        newRow[lastUpdatedIdx] = now;
-                        plan.Rows[t] = newRow;
-                    }
-                    updated++;
-                }
+                updated++;
+
                 // 同じ表の中で先に追加した行は「追加」のまま（「新規」を消さない）
                 // （例: 受信ファイルに同じキーの行が2つあると、1つ目で追加、2つ目で上書きになるが、今回初めて来た行なので「新規」のまま）
                 // 前の受信ファイルで追加した行は、今回の受信ファイルにとっては既にある行なので「上書き」（「新規」を消す）
-                // 手配情報で値を変えなかった行も、手配情報に有る行なので「上書き」と同じ扱い（状態は空）
                 if (!addedKeys.Contains(key)) updatedKeys.Add(key);
             }
             else
@@ -297,30 +275,34 @@ internal static class PlanMerger
             Log($"[警告] キー列（{string.Join("・", keyCols)}）が空の行は取り込みません: {skippedEmptyKey} 行");
         if (conflicts > 0)
             Log($"[警告] 受信ファイルに、キー列が同じで内容が違う行があります（{conflicts} 行。例: {firstConflict}）。"
-                + (fillOnly
-                    ? "先の行の内容を残し、空のセルだけ後の行で埋めました。"
+                + (addOnly
+                    ? "先の行だけを追加しました。"
                     : "後の行の内容で上書きしたので、先の行は入荷予定ファイルに残りません。")
                 + "分納などで同じキーの行がある場合は、KeyColumns に列を追加してください。");
 
         // 4. 状態の列。今回の受信ファイルの内容だけで決める
-        //   追加した行       → 「新規」（手配情報 fillOnly のときは「完納」。手配情報にしか無い行は、もう入荷して受信ファイルから消えた行）
-        //   上書きした行     → 空（「新規」も消す。手配情報 fillOnly のときは、もう「完納」の行は「完納」のまま）
+        //   追加した行       → 「新規」
+        //   上書きした行     → 空（「新規」も消す）
         //   更新しなかった行 → 「完納」
         //   キーが空の行は照合できないので「完納」
         // 前回の実行や、同じ実行の中の前の受信ファイルで付いた「新規」「完納」も、ここで全行決め直す
         // （受信ファイルが複数あるとき、状態はこのオーダーが載っていた最後の受信ファイルで決まる。
         //   1つずつ別々に実行したのと同じ結果になる）
+        // 手配情報（addOnly）のときは、追加した行だけ「完納」にし、ほかの行の状態は変えない
+        // （手配情報にしか無い行は、もう入荷して受信ファイルから消えた行。既にある行は、受信ファイルで決まった状態のまま）
         for (int i = 0; i < plan.Rows.Count; i++)
         {
             string k = IsKeyEmpty(plan.Rows[i]) ? "" : KeyOf(plan.Rows[i]);
-            // 決め直す前の状態（手配情報のとき、もう「完納」の行を「完納」のまま残すのに使う）
-            bool wasCompleted = string.Equals(plan.Rows[i][statusIdx].Trim(), s.CompletedText, StringComparison.Ordinal);
+            if (addOnly)
+            {
+                if (k.Length > 0 && addedKeys.Contains(k)) plan.Rows[i][statusIdx] = s.CompletedText;
+                continue;
+            }
             plan.Rows[i][statusIdx] =
-                k.Length > 0 && addedKeys.Contains(k) ? (fillOnly ? s.CompletedText : s.NewText)
-                : k.Length > 0 && updatedKeys.Contains(k) ? (fillOnly && wasCompleted ? s.CompletedText : "")
+                k.Length > 0 && addedKeys.Contains(k) ? s.NewText
+                : k.Length > 0 && updatedKeys.Contains(k) ? ""
                 : s.CompletedText;
         }
-
 
         // 5. Excel に書き込む（今回足した列は位置を渡して、シートにも列ごと挿入してもらう）
         PlanFile.Write(planPath, plan, s, statusIdx, insertedCols.Select(plan.IndexOf).ToList());

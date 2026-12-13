@@ -8,7 +8,7 @@ namespace ArrivalPlanMerger;
 /// <remarks>
 /// <para>exe の場所に logs フォルダを作れない・書き込めないとき（Program Files に置いた場合など）は、
 /// %LOCALAPPDATA%\ArrivalPlanMerger\logs に書く。どちらにも書けなければ画面にだけ出す。
-/// 二重起動を防ぐロックファイルは、ログの場所によらず exe と同じフォルダの logs に置く（Program.TryLockRun）。</para>
+/// 二重起動を防ぐロックファイルは、ログの場所によらず exe と同じフォルダの logs に置く（RunLock.TryAcquire）。</para>
 /// <para>ほかのクラスからは <c>using static ArrivalPlanMerger.Logger;</c> を書いて、<c>Log("…")</c> だけで呼べるようにしている。</para>
 /// <para>ログの保存日数・上限サイズは設定から読むので、設定を読む前はファイルを開けない。
 /// そのため <see cref="Open"/> より前に出したメッセージはためておき、開いたときにまとめて書く。</para>

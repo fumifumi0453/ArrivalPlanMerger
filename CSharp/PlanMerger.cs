@@ -59,7 +59,60 @@ internal static class PlanMerger
     internal static (int added, int updated) Merge(string planPath, string order, Table incoming, Settings s, Encoding enc,
                                                           FileChanges changes, DateTime? updatedAt = null, bool addOnly = false)
     {
-        // 1. 入荷予定ファイルを読む
+        // 1. 入荷予定ファイルを読む（別のオーダーの行が入っていないかも確かめる）
+        var plan = ReadOrCreatePlan(planPath, incoming, s, enc, changes);
+        CheckNoOtherOrder(plan, s, order, planPath);
+
+        // 2. 状態の列・最終更新日の列・キー列（KeyBlankValues の列）が無ければ足す
+        var insertedCols = AddMissingColumns(plan, s, planPath);
+
+        // 列を足し終わってから位置を調べる（足した列の分、位置がずれるため）
+        int statusIdx = plan.IndexOf(s.StatusColumn);
+        int lastUpdatedIdx = plan.IndexOf(s.LastUpdatedColumn);
+
+        // どの行も見出しと同じ列数にそろえる（足りない分は空文字）。以降は row[列番号] を範囲外を気にせず使える
+        foreach (var r in plan.Rows)
+            while (r.Count < plan.Header.Count) r.Add("");
+
+        // 入荷予定ファイルの列順に合わせるための対応表（最終更新日・状態は取り込み対象外）
+        //   map[入荷予定ファイルの列番号] = 分割した表の列番号（分割した表に無い列は -1）
+        //   例: 入荷予定ファイルが「状態, オーダー番号, 品番, メモ, 最終更新日」、分割した表が「オーダー番号, 品番」なら
+        //       map = [-1, 0, 1, -1, -1]
+        var map = plan.Header.Select((h, i) =>
+            i == lastUpdatedIdx || i == statusIdx ? -1 : incoming.IndexOf(h)).ToArray();
+        // 分割した表にあって入荷予定ファイルに無い列（OutputColumns に後から列を足したときなど）は取り込めないので、知らせる
+        var missing = incoming.Header.Where(h => plan.IndexOf(h) < 0).ToList();
+        if (missing.Count > 0)
+            Log($"[警告] 入荷予定ファイルに無い列は取り込みません: {string.Join(", ", missing)}");
+
+        // 行のキーの作り方と、既存行のキー → 行番号の索引
+        var keys = new RowKeys(plan, map, s, planPath);
+        var index = IndexRows(plan, keys, planPath);
+
+        // 3. キーで照合して、上書きまたは追加する
+        //    最終更新日は、このマージで追加・上書きした行すべてに同じ日時を入れる
+        string now = (updatedAt ?? DateTime.Now).ToString(s.LastUpdatedFormat);
+        var result = ApplyRows(plan, incoming, map, keys, index, lastUpdatedIdx, now, addOnly);
+
+        // 4. 状態の列を、今回の受信ファイルの内容だけで決め直す
+        SetStatus(plan, keys, result, statusIdx, s, addOnly);
+
+        // 5. Excel に書き込む（今回足した列は位置を渡して、シートにも列ごと挿入してもらう）
+        PlanFile.Write(planPath, plan, s, statusIdx, insertedCols.Select(plan.IndexOf).ToList());
+        return (result.Added, result.Updated);
+    }
+
+    /// <summary>
+    /// 入荷予定ファイルを読む。無ければ、以前の CSV 版から引き継ぐか、OutputColumns の列で新しく作る。
+    /// </summary>
+    /// <remarks>既存の入荷予定ファイルを読んだときは、変更する前にバックアップを取る。</remarks>
+    /// <param name="planPath">入荷予定ファイル（.xlsx）のパス</param>
+    /// <param name="incoming">このオーダーの分割した表（新しく作るときの列に使う）</param>
+    /// <param name="s">設定</param>
+    /// <param name="enc">以前の CSV 版の入荷予定ファイルを読むときの文字コード</param>
+    /// <param name="changes">この受信ファイルで行った変更の記録（作ったバックアップを書き足す）</param>
+    private static Table ReadOrCreatePlan(string planPath, Table incoming, Settings s, Encoding enc, FileChanges changes)
+    {
         Table plan;
         string csvPath = Path.ChangeExtension(planPath, ".csv");
         if (File.Exists(planPath))
@@ -87,20 +140,42 @@ internal static class PlanMerger
         // 空のファイルなら OutputColumns の列で作る
         if (plan.Header.Count == 0)
             plan.Header.AddRange(NewPlanHeader(incoming, s));
+        return plan;
+    }
 
-        // 別のオーダーの行が入っていないか確かめる
-        // オーダー番号のフォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
-        // そのまま進むと、2つのオーダーの行が1つの入荷予定ファイルに混ざり、一方が来なかった回に「完納」になってしまう
+    /// <summary>
+    /// 入荷予定ファイルに別のオーダーの行が入っていないか確かめる。
+    /// </summary>
+    /// <remarks>
+    /// オーダー番号のフォルダ名に使えない文字は _ に置き換えるので、"A/1" と "A_1" は同じフォルダになる。
+    /// そのまま進むと、2つのオーダーの行が1つの入荷予定ファイルに混ざり、一方が来なかった回に「完納」になってしまう。
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">別のオーダーの行があるとき</exception>
+    private static void CheckNoOtherOrder(Table plan, Settings s, string order, string planPath)
+    {
         string? other = OtherOrder(plan, s, order, Path.GetFileName(Path.GetDirectoryName(Path.GetFullPath(planPath)))!);
         if (other != null)
             throw new InvalidOperationException(
                 $"入荷予定ファイルに別のオーダー番号「{other}」の行があります（今回のオーダー番号は「{order}」）。"
                 + $"フォルダ名にすると同じ名前になるオーダー番号がないか確認してください: {planPath}");
+    }
 
-        // 2. 状態の列（今回更新しなかった行に「完納」を入れる）が無ければ先頭の列に追加する
-        //    既にあれば、その位置のまま使う（ユーザーが列を動かしていても、列名で探す）
-        //    今回足した列は、Excel のシートにも列ごと挿入するよう、PlanFile.Write に伝える（insertedCols）
+    /// <summary>
+    /// 状態の列・最終更新日の列・KeyBlankValues を決めたキー列が入荷予定ファイルに無ければ足す。
+    /// </summary>
+    /// <param name="plan">入荷予定ファイルの表（列を足す）</param>
+    /// <param name="s">設定</param>
+    /// <param name="planPath">入荷予定ファイルのパス（ログ用）</param>
+    /// <returns>
+    /// 今回足した列の名前。Excel のシートにも列ごと挿入するよう、PlanFile.Write に伝える
+    /// （シートの列ごと挿入するので、手で足したメモ列や列幅もずれない）
+    /// </returns>
+    private static List<string> AddMissingColumns(Table plan, Settings s, string planPath)
+    {
         var insertedCols = new List<string>();
+
+        // 状態の列（今回更新しなかった行に「完納」を入れる）が無ければ先頭の列に追加する
+        // 既にあれば、その位置のまま使う（ユーザーが列を動かしていても、列名で探す）
         string statusCol = s.StatusColumn;
         if (plan.IndexOf(statusCol) < 0)
         {
@@ -110,7 +185,7 @@ internal static class PlanMerger
         }
 
         // 最終更新日の列が無ければ最後の列に追加する
-        // （既存の行の値は、下の「列数をそろえる」で空になる。上書きした行だけ日時が入る）
+        // （既存の行の値は、Merge の「列数をそろえる」で空になる。上書きした行だけ日時が入る）
         string lastUpdatedCol = s.LastUpdatedColumn;
         if (plan.IndexOf(lastUpdatedCol) < 0)
         {
@@ -125,95 +200,73 @@ internal static class PlanMerger
         {
             int at = plan.IndexOf(lastUpdatedCol);
             plan.Header.Insert(at, k);
-            // 列数が at より少ない行は、その先がすべて空なので、下の「列数をそろえる」で空が入る
+            // 列数が at より少ない行は、その先がすべて空なので、Merge の「列数をそろえる」で空が入る
             foreach (var r in plan.Rows) if (r.Count >= at) r.Insert(at, "");
             insertedCols.Add(k);
             Log($"入荷予定ファイルにキー列「{k}」を追加: {planPath}");
         }
+        return insertedCols;
+    }
 
-        // 列を足し終わってから位置を調べる（足した列の分、位置がずれるため）
-        int statusIdx = plan.IndexOf(statusCol);
-        int lastUpdatedIdx = plan.IndexOf(lastUpdatedCol);
-
-        // どの行も見出しと同じ列数にそろえる（足りない分は空文字）。以降は row[列番号] を範囲外を気にせず使える
-        foreach (var r in plan.Rows)
-            while (r.Count < plan.Header.Count) r.Add("");
-
-        // 入荷予定ファイルの列順に合わせるための対応表（最終更新日・状態は取り込み対象外）
-        //   map[入荷予定ファイルの列番号] = 分割した表の列番号（分割した表に無い列は -1）
-        //   例: 入荷予定ファイルが「状態, オーダー番号, 品番, メモ, 最終更新日」、分割した表が「オーダー番号, 品番」なら
-        //       map = [-1, 0, 1, -1, -1]
-        var map = plan.Header.Select((h, i) =>
-            i == lastUpdatedIdx || i == statusIdx ? -1 : incoming.IndexOf(h)).ToArray();
-        // 分割した表にあって入荷予定ファイルに無い列（OutputColumns に後から列を足したときなど）は取り込めないので、知らせる
-        var missing = incoming.Header.Where(h => plan.IndexOf(h) < 0).ToList();
-        if (missing.Count > 0)
-            Log($"[警告] 入荷予定ファイルに無い列は取り込みません: {string.Join(", ", missing)}");
-
-        // キー列。KeyColumns が空なら、入荷予定ファイルと新しいファイルの両方にある列すべて
-        var keyCols = s.KeyColumns.Count > 0
-            ? s.KeyColumns
-            : plan.Header.Where((h, i) => map[i] >= 0).ToList();
-        if (keyCols.Count == 0)
-            throw new InvalidOperationException($"入荷予定ファイルと新しいファイルに共通の列がありません: {planPath}");
-        // キー列の、入荷予定ファイルでの列番号
-        var keyIdx = keyCols.Select(k =>
-        {
-            int i = plan.IndexOf(k);
-            if (i < 0) throw new InvalidOperationException($"入荷予定ファイルにキー列「{k}」がありません: {planPath}");
-            return i;
-        }).ToArray();
-
-        // 行のキー: キー列の値（前後の空白を除く）を、値に出てこない区切り文字（\u001F = 制御文字 US）でつないだ文字列
-        // （例えば "," でつなぐと、品番に "," が入っているときに別の行と同じキーになってしまうことがある）
-        string KeyOf(List<string> row) =>
-            string.Join("\u001F", Enumerable.Range(0, keyIdx.Length).Select(j => KeyCell(row, j)));
-
-        // キー列が空白のときに照合で使う値（KeyBlankValues）。keyIdx と同じ並びで、決めていない列は null
-        //   例: { "分納回数": "1" } なら、分納回数が空白の行は "1" として照合する（空白の行と 1 の行が同じキーになる）
-        var blankAs = keyCols.Select(k => s.KeyBlankValues.TryGetValue(k, out var v) ? KeyValue(v) : null).ToArray();
-
-        // j 番目のキー列の、キーにするときの値（KeyValue で整えた値。空白で KeyBlankValues があれば、その値）
-        string KeyCell(List<string> row, int j)
-        {
-            string v = keyIdx[j] < row.Count ? KeyValue(row[keyIdx[j]]) : "";
-            return v.Length == 0 && blankAs[j] != null ? blankAs[j]! : v;
-        }
-
-        // キーが空の行（例: 品番が空）は、どれも同じキーになって1行にまとめられてしまうので、照合に使わない
-        //   KeyColumns を指定したとき : キー列のどれか1つでも空なら「キーが空」
-        //   KeyColumns が空のとき     : 共通の列がすべて空なら「キーが空」
-        // KeyBlankValues を決めた列は、空白でも値があるとみなすので「キーが空」の理由にならない
-        bool keyColumnsGiven = s.KeyColumns.Count > 0;
-        bool IsKeyEmpty(List<string> row) => keyColumnsGiven
-            ? Enumerable.Range(0, keyIdx.Length).Any(j => KeyCell(row, j).Length == 0)
-            : Enumerable.Range(0, keyIdx.Length).All(j => KeyCell(row, j).Length == 0);
-
-        // 既存行のキー → 行番号（同じキーの行が複数あれば全部。大文字・小文字は区別しない）
+    /// <summary>
+    /// 既存行のキー → 行番号の索引を作る（同じキーの行が複数あれば全部。大文字・小文字は区別しない）。
+    /// </summary>
+    /// <remarks>
+    /// キーが空の行は索引に入れない（照合に使わない）。
+    /// 同じキーの行やキーが空の行は、手で編集したときなどにできることがある。処理は続けるが、気づけるよう警告を出す。
+    /// </remarks>
+    private static Dictionary<string, List<int>> IndexRows(Table plan, RowKeys keys, string planPath)
+    {
         var index = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
         int emptyKeyRows = 0;
         for (int i = 0; i < plan.Rows.Count; i++)
         {
-            if (IsKeyEmpty(plan.Rows[i])) { emptyKeyRows++; continue; }
-            string k = KeyOf(plan.Rows[i]);
+            if (keys.IsEmpty(plan.Rows[i])) { emptyKeyRows++; continue; }
+            string k = keys.KeyOf(plan.Rows[i]);
             if (!index.TryGetValue(k, out var list)) index[k] = list = new List<int>();
             list.Add(i);
         }
-        // 同じキーの行やキーが空の行は、手で編集したときなどにできることがある。処理は続けるが、気づけるよう警告を出す
         int dupKeys = index.Values.Count(v => v.Count > 1);
         if (dupKeys > 0)
             Log($"[警告] 入荷予定ファイルに同じキーの行があります（{dupKeys} 件）。同じキーの行はすべて上書きします: {planPath}");
         if (emptyKeyRows > 0)
-            Log($"[警告] 入荷予定ファイルにキー列（{string.Join("・", keyCols)}）が空の行があります（{emptyKeyRows} 行）。"
+            Log($"[警告] 入荷予定ファイルにキー列（{string.Join("・", keys.Columns)}）が空の行があります（{emptyKeyRows} 行）。"
                 + $"これらの行は上書きしません: {planPath}");
+        return index;
+    }
 
-        // 3. キーで照合して、上書きまたは追加する
-        //    最終更新日は、このマージで追加・上書きした行すべてに同じ日時を入れる
-        string now = (updatedAt ?? DateTime.Now).ToString(s.LastUpdatedFormat);
-        int added = 0, updated = 0, skippedEmptyKey = 0;
-        // 今回追加した行・上書きした行のキー（状態の列を決めるのに使う）
-        var addedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var updatedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    /// <summary><see cref="ApplyRows"/> の結果。</summary>
+    private sealed class MergeResult
+    {
+        /// <summary>追加した行数。</summary>
+        public int Added { get; set; }
+
+        /// <summary>上書きした行数（受信ファイルの行数で数える）。</summary>
+        public int Updated { get; set; }
+
+        /// <summary>今回追加した行のキー。</summary>
+        public HashSet<string> AddedKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>今回上書きした行のキー（同じ表の中で先に追加した行は入れない）。</summary>
+        public HashSet<string> UpdatedKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 分割した表の行を、キーで照合して入荷予定ファイルの表に上書きまたは追加する。
+    /// </summary>
+    /// <param name="plan">入荷予定ファイルの表（行を上書き・追加する）</param>
+    /// <param name="incoming">このオーダーの分割した表</param>
+    /// <param name="map">入荷予定ファイルの列番号 → 分割した表の列番号（無い列は -1）</param>
+    /// <param name="keys">行のキーの作り方</param>
+    /// <param name="index">既存行のキー → 行番号（追加した行も書き足す）</param>
+    /// <param name="lastUpdatedIdx">最終更新日の列番号</param>
+    /// <param name="now">最終更新日に入れる文字列</param>
+    /// <param name="addOnly">無い行を追加するだけか（手配情報 --tehai）</param>
+    private static MergeResult ApplyRows(Table plan, Table incoming, int[] map, RowKeys keys,
+                                         Dictionary<string, List<int>> index, int lastUpdatedIdx, string now, bool addOnly)
+    {
+        var result = new MergeResult();
+        int skippedEmptyKey = 0;
 
         // 今回の分割した表で先に出てきた行（キー → 行の内容）。同じキーで内容が違う行を見つけて警告するため
         var seen = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -223,8 +276,8 @@ internal static class PlanMerger
         {
             // 分割した表の行を、入荷予定ファイルの列の並びに並べ替える（入荷予定ファイルにしか無い列は空）
             var row = map.Select(m => m >= 0 ? inRow[m] : "").ToList();
-            if (IsKeyEmpty(row)) { skippedEmptyKey++; continue; }
-            string key = KeyOf(row);
+            if (keys.IsEmpty(row)) { skippedEmptyKey++; continue; }
+            string key = keys.KeyOf(row);
 
             // 同じキーの行が受信ファイルに複数あると、後の行で上書きされて先の行は残らない（分納の行など）。
             // 内容が違うときは気づけるよう、警告を出す（全く同じ行が重なっているだけなら何もしない）
@@ -233,7 +286,7 @@ internal static class PlanMerger
                 if (!prev.SequenceEqual(row))
                 {
                     conflicts++;
-                    firstConflict ??= string.Join("・", keyIdx.Select(i => $"{plan.Header[i]}={row[i].Trim()}"));
+                    firstConflict ??= string.Join("・", keys.Indexes.Select(i => $"{plan.Header[i]}={row[i].Trim()}"));
                 }
             }
             else seen[key] = new List<string>(row);
@@ -254,12 +307,12 @@ internal static class PlanMerger
                     newRow[lastUpdatedIdx] = now;
                     plan.Rows[t] = newRow;
                 }
-                updated++;
+                result.Updated++;
 
                 // 同じ表の中で先に追加した行は「追加」のまま（「新規」を消さない）
                 // （例: 受信ファイルに同じキーの行が2つあると、1つ目で追加、2つ目で上書きになるが、今回初めて来た行なので「新規」のまま）
                 // 前の受信ファイルで追加した行は、今回の受信ファイルにとっては既にある行なので「上書き」（「新規」を消す）
-                if (!addedKeys.Contains(key)) updatedKeys.Add(key);
+                if (!result.AddedKeys.Contains(key)) result.UpdatedKeys.Add(key);
             }
             else
             {
@@ -267,46 +320,124 @@ internal static class PlanMerger
                 row[lastUpdatedIdx] = now;
                 plan.Rows.Add(row);
                 index[key] = new List<int> { plan.Rows.Count - 1 };
-                addedKeys.Add(key);
-                added++;
+                result.AddedKeys.Add(key);
+                result.Added++;
             }
         }
         if (skippedEmptyKey > 0)
-            Log($"[警告] キー列（{string.Join("・", keyCols)}）が空の行は取り込みません: {skippedEmptyKey} 行");
+            Log($"[警告] キー列（{string.Join("・", keys.Columns)}）が空の行は取り込みません: {skippedEmptyKey} 行");
         if (conflicts > 0)
             Log($"[警告] 受信ファイルに、キー列が同じで内容が違う行があります（{conflicts} 行。例: {firstConflict}）。"
                 + (addOnly
                     ? "先の行だけを追加しました。"
                     : "後の行の内容で上書きしたので、先の行は入荷予定ファイルに残りません。")
                 + "分納などで同じキーの行がある場合は、KeyColumns に列を追加してください。");
+        return result;
+    }
 
-        // 4. 状態の列。今回の受信ファイルの内容だけで決める
-        //   追加した行       → 「新規」
-        //   上書きした行     → 空（「新規」も消す）
-        //   更新しなかった行 → 「完納」
-        //   キーが空の行は照合できないので「完納」
-        // 前回の実行や、同じ実行の中の前の受信ファイルで付いた「新規」「完納」も、ここで全行決め直す
-        // （受信ファイルが複数あるとき、状態はこのオーダーが載っていた最後の受信ファイルで決まる。
-        //   1つずつ別々に実行したのと同じ結果になる）
-        // 手配情報（addOnly）のときは、追加した行だけ「完納」にし、ほかの行の状態は変えない
-        // （手配情報にしか無い行は、もう入荷して受信ファイルから消えた行。既にある行は、受信ファイルで決まった状態のまま）
+    /// <summary>
+    /// 状態の列を、今回の受信ファイルの内容だけで決める。
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    ///   <item>追加した行 → 「新規」</item>
+    ///   <item>上書きした行 → 空（「新規」も消す）</item>
+    ///   <item>更新しなかった行 → 「完納」（キーが空の行は照合できないので「完納」）</item>
+    /// </list>
+    /// <para>前回の実行や、同じ実行の中の前の受信ファイルで付いた「新規」「完納」も、ここで全行決め直す
+    /// （受信ファイルが複数あるとき、状態はこのオーダーが載っていた最後の受信ファイルで決まる。
+    /// 1つずつ別々に実行したのと同じ結果になる）。</para>
+    /// <para>手配情報（addOnly）のときは、追加した行だけ「完納」にし、ほかの行の状態は変えない
+    /// （手配情報にしか無い行は、もう入荷して受信ファイルから消えた行。既にある行は、受信ファイルで決まった状態のまま）。</para>
+    /// </remarks>
+    private static void SetStatus(Table plan, RowKeys keys, MergeResult result, int statusIdx, Settings s, bool addOnly)
+    {
         for (int i = 0; i < plan.Rows.Count; i++)
         {
-            string k = IsKeyEmpty(plan.Rows[i]) ? "" : KeyOf(plan.Rows[i]);
+            string k = keys.IsEmpty(plan.Rows[i]) ? "" : keys.KeyOf(plan.Rows[i]);
             if (addOnly)
             {
-                if (k.Length > 0 && addedKeys.Contains(k)) plan.Rows[i][statusIdx] = s.CompletedText;
+                if (k.Length > 0 && result.AddedKeys.Contains(k)) plan.Rows[i][statusIdx] = s.CompletedText;
                 continue;
             }
             plan.Rows[i][statusIdx] =
-                k.Length > 0 && addedKeys.Contains(k) ? s.NewText
-                : k.Length > 0 && updatedKeys.Contains(k) ? ""
+                k.Length > 0 && result.AddedKeys.Contains(k) ? s.NewText
+                : k.Length > 0 && result.UpdatedKeys.Contains(k) ? ""
                 : s.CompletedText;
         }
+    }
 
-        // 5. Excel に書き込む（今回足した列は位置を渡して、シートにも列ごと挿入してもらう）
-        PlanFile.Write(planPath, plan, s, statusIdx, insertedCols.Select(plan.IndexOf).ToList());
-        return (added, updated);
+    /// <summary>
+    /// 行のキー（照合に使う値）の作り方。
+    /// </summary>
+    /// <remarks>
+    /// <para>キー列は設定の KeyColumns。空なら、入荷予定ファイルと分割した表の両方にある列すべて。</para>
+    /// <para>行のキーは、キー列の値（<see cref="KeyValue"/> で整えた値）を、値に出てこない区切り文字（\u001F = 制御文字 US）でつないだ文字列
+    /// （例えば "," でつなぐと、品番に "," が入っているときに別の行と同じキーになってしまうことがある）。</para>
+    /// <para>KeyBlankValues を決めたキー列は、空白をその値として照合する
+    /// （例: <c>{ "分納回数": "1" }</c> なら、分納回数が空白の行は "1" として照合する。空白の行と 1 の行が同じキーになる）。</para>
+    /// </remarks>
+    private sealed class RowKeys
+    {
+        // キー列の、入荷予定ファイルでの列番号
+        private readonly int[] _idx;
+        // キー列が空白のときに照合で使う値（KeyBlankValues）。_idx と同じ並びで、決めていない列は null
+        private readonly string?[] _blankAs;
+        // KeyColumns を指定したか（「キーが空」の判定が変わる）
+        private readonly bool _columnsGiven;
+
+        /// <summary>キー列の名前。</summary>
+        public List<string> Columns { get; }
+
+        /// <summary>キー列の、入荷予定ファイルでの列番号。</summary>
+        public IReadOnlyList<int> Indexes => _idx;
+
+        /// <param name="plan">入荷予定ファイルの表</param>
+        /// <param name="map">入荷予定ファイルの列番号 → 分割した表の列番号（無い列は -1）</param>
+        /// <param name="s">設定</param>
+        /// <param name="planPath">入荷予定ファイルのパス（エラーのメッセージ用）</param>
+        /// <exception cref="InvalidOperationException">キー列が無いとき</exception>
+        public RowKeys(Table plan, int[] map, Settings s, string planPath)
+        {
+            Columns = s.KeyColumns.Count > 0
+                ? s.KeyColumns
+                : plan.Header.Where((h, i) => map[i] >= 0).ToList();
+            if (Columns.Count == 0)
+                throw new InvalidOperationException($"入荷予定ファイルと新しいファイルに共通の列がありません: {planPath}");
+            _idx = Columns.Select(k =>
+            {
+                int i = plan.IndexOf(k);
+                if (i < 0) throw new InvalidOperationException($"入荷予定ファイルにキー列「{k}」がありません: {planPath}");
+                return i;
+            }).ToArray();
+            _blankAs = Columns.Select(k => s.KeyBlankValues.TryGetValue(k, out var v) ? KeyValue(v) : null).ToArray();
+            _columnsGiven = s.KeyColumns.Count > 0;
+        }
+
+        /// <summary>行のキー。</summary>
+        public string KeyOf(List<string> row) =>
+            string.Join("\u001F", Enumerable.Range(0, _idx.Length).Select(j => Cell(row, j)));
+
+        /// <summary>
+        /// キーが空の行か。キーが空の行（例: 品番が空）は、どれも同じキーになって1行にまとめられてしまうので、照合に使わない。
+        /// </summary>
+        /// <remarks>
+        /// <list type="bullet">
+        ///   <item>KeyColumns を指定したとき: キー列のどれか1つでも空なら「キーが空」</item>
+        ///   <item>KeyColumns が空のとき: 共通の列がすべて空なら「キーが空」</item>
+        /// </list>
+        /// KeyBlankValues を決めた列は、空白でも値があるとみなすので「キーが空」の理由にならない。
+        /// </remarks>
+        public bool IsEmpty(List<string> row) => _columnsGiven
+            ? Enumerable.Range(0, _idx.Length).Any(j => Cell(row, j).Length == 0)
+            : Enumerable.Range(0, _idx.Length).All(j => Cell(row, j).Length == 0);
+
+        // j 番目のキー列の、キーにするときの値（KeyValue で整えた値。空白で KeyBlankValues があれば、その値）
+        private string Cell(List<string> row, int j)
+        {
+            string v = _idx[j] < row.Count ? KeyValue(row[_idx[j]]) : "";
+            return v.Length == 0 && _blankAs[j] != null ? _blankAs[j]! : v;
+        }
     }
 
     /// <summary>

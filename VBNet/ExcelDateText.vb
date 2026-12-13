@@ -107,7 +107,7 @@ Friend Module ExcelDateText
     Private Function RoundToSecond(d As Date) As Date
         Dim ticks As Long = d.Ticks + TimeSpan.TicksPerSecond \ 2
         If ticks > DateTime.MaxValue.Ticks Then Return d
-        Return New DateTime(ticks \ TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, d.Kind)
+        Return New DateTime((ticks \ TimeSpan.TicksPerSecond) * TimeSpan.TicksPerSecond, d.Kind)   ' VB の \ は * より後に計算されるので括弧が必要
     End Function
 
     ' ------------------------------------------------------------------

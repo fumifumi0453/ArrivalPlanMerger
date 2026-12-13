@@ -11,7 +11,7 @@ namespace ArrivalPlanMerger;
 ///   <item><c>--settings パス</c>: settings.json のパス</item>
 /// </list>
 /// <para>通常の処理では、位置の引数の1つ目が settings.json のパス（今までどおり）。</para>
-/// <para>引数の誤りは、ここでは例外にせず <see cref="Error"/> に入れておく。
+/// <para>引数の誤りは、ここでは例外にせず <see cref="ErrorMessage"/> に入れておく。
 /// 打ち間違いを黙って無視しないよう、呼び出し元でログを開いてからエラーにするため。</para>
 /// </remarks>
 internal sealed class CommandLine
@@ -29,7 +29,7 @@ internal sealed class CommandLine
     public List<string> RebuildOrders { get; } = new();
 
     /// <summary>引数の誤り（最初の1つ）。誤りが無ければ null。</summary>
-    public string? Error { get; private set; }
+    public string? ErrorMessage { get; private set; }
 
     /// <summary>引数を読む。</summary>
     /// <param name="args">Main の引数</param>
@@ -46,14 +46,14 @@ internal sealed class CommandLine
             else if (string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase))
             {
                 if (i + 1 >= args.Length || args[i + 1].Trim().Length == 0)
-                    cl.Error ??= "--settings の後に settings.json のパスがありません。";
+                    cl.ErrorMessage ??= "--settings の後に settings.json のパスがありません。";
                 else if (cl.SettingsPath != null)
-                    cl.Error ??= "--settings が2回あります。";
+                    cl.ErrorMessage ??= "--settings が2回あります。";
                 else
                     cl.SettingsPath = args[i + 1];
                 i++;   // パスを読み飛ばす
             }
-            else if (a.StartsWith("--")) cl.Error ??= $"知らない引数です: {a}（使えるのは --rebuild、--tehai、--settings パス）";
+            else if (a.StartsWith("--")) cl.ErrorMessage ??= $"知らない引数です: {a}（使えるのは --rebuild、--tehai、--settings パス）";
             else positional.Add(a);
         }
 
@@ -65,11 +65,11 @@ internal sealed class CommandLine
         {
             // 通常の処理で書ける位置の引数は、settings.json のパス1つだけ
             if (cl.SettingsPath != null)
-                cl.Error ??= $"settings.json のパスが2つあります（--settings と {positional[0]}）。";
+                cl.ErrorMessage ??= $"settings.json のパスが2つあります（--settings と {positional[0]}）。";
             else
                 cl.SettingsPath = positional[0];
             if (positional.Count > 1)
-                cl.Error ??= $"余分な引数です: {string.Join(" ", positional.Skip(1))}（通常の処理で書ける位置の引数は、settings.json のパス1つだけです）";
+                cl.ErrorMessage ??= $"余分な引数です: {string.Join(" ", positional.Skip(1))}（通常の処理で書ける位置の引数は、settings.json のパス1つだけです）";
         }
         return cl;
     }

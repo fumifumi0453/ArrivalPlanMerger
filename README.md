@@ -107,7 +107,10 @@ ArrivalPlanMerger.exe --rebuild --settings D:\設定\settings.json A1
 
 | ファイル | 中身 |
 |---|---|
-| `Program.cs` | 全体の流れ（起動・ロック・受信ファイルごとの処理・完納処理） |
+| `Program.cs` | 入口（引数と設定を読み、通常の処理・手配情報をマージ・再構成のどれかを呼ぶ） |
+| `CommandLine.cs` | 引数の読み取り |
+| `RunLock.cs` | 二重起動を防ぐロック |
+| `InputImporter.cs` | 受信 Excel の取り込みの流れ（受信ファイルごとの処理・完納処理。`--tehai` も） |
 | `Settings.cs` / `SettingsLoader.cs` | 設定の項目と抽出条件 / settings.json の読み込みと確認 |
 | `RunState.cs` | 実行中に覚えておく情報と、エラー時に元に戻す処理 |
 | `Table.cs` | 見出し付きの表 |
@@ -155,6 +158,7 @@ C# 版と全く同じ動作の VB.NET 版です（.NET 10 コンソールアプ�
 - Visual Studio で `VBNet/ArrivalPlanMerger.vbproj` を開き、C# 版と同じように発行（フォルダー）すると、ランタイム不要の単一 exe（win-x64）ができる
   - exe の名前も同じ `ArrivalPlanMerger.exe`。実行先にコピーするファイルも C# 版と同じなので、C# 版の exe と置き換えて使える
 - ソースの構成は C# 版と1対1（`Program.cs` ↔ `Program.vb` など）。C# の static クラスは VB の `Module` にしている
+  - VB は `\`（整数の割り算）が `*` より後に計算されるので、C# から写すときは括弧を付ける（`(a \ b) * b`）
 - `Option Strict On` / `Option Explicit On` / `Option Infer On` / `Option Compare Binary`
 - 機能や `settings.json` の既定値を変えるときは、C# 版と VB.NET 版の両方を直す
 

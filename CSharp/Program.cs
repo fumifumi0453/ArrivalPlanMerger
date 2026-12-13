@@ -45,18 +45,18 @@ internal static class Program
         // settings.json の場所。指定が無ければ exe と同じフォルダ
         // （カレントフォルダではなく exe の場所にするのは、ショートカットやタスクスケジューラーから起動しても同じ設定を読むため）
         string settingsPath = cl.SettingsPath ?? Path.Combine(AppContext.BaseDirectory, "settings.json");
-        FileStream? runLock = null;
+        FileStream? lockFile = null;
 
         try
         {
             var settings = LoadSettingsAndOpenLog(settingsPath);
             // 引数の誤りは、ログを開いてからエラーにする（打ち間違いを黙って無視しない）
-            if (cl.Error != null)
-                throw new InvalidOperationException(cl.Error);
+            if (cl.ErrorMessage != null)
+                throw new InvalidOperationException(cl.ErrorMessage);
 
             // 二重起動の防止。ログを開いた後に行うので、「別の実行中」もログに残る
-            runLock = RunLock.TryAcquire();
-            if (runLock == null)
+            lockFile = RunLock.TryAcquire();
+            if (lockFile == null)
             {
                 Log("[エラー] 別の ArrivalPlanMerger が実行中のため、何もせずに終了します。");
                 return 3;
@@ -84,7 +84,7 @@ internal static class Program
         finally
         {
             // ロックとログは、どの終わり方でも必ず閉じる（ロックは閉じた時点で次の実行が取れるようになる）
-            runLock?.Dispose();
+            lockFile?.Dispose();
             Logger.Close();
         }
     }

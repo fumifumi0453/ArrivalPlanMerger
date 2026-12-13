@@ -52,7 +52,8 @@ internal static class Program
         //   --settings パス          settings.json のパス
         // 通常の処理では、位置の引数の1つ目が settings.json のパス（今までどおり）
         bool rebuild = false, tehai = false;
-        string? settingsArg = null, badArg = null;
+        // 引数の誤り（最初の1つ）。打ち間違いを黙って無視しないよう、ログを開いてからエラーにする
+        string? settingsArg = null, argError = null;
         var positional = new List<string>();
         for (int i = 0; i < args.Length; i++)
         {
@@ -60,12 +61,30 @@ internal static class Program
             if (a.Length == 0) continue;
             if (string.Equals(a, "--rebuild", StringComparison.OrdinalIgnoreCase)) rebuild = true;
             else if (string.Equals(a, "--tehai", StringComparison.OrdinalIgnoreCase)) tehai = true;
-            else if (string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) settingsArg = args[++i];
-            else if (a.StartsWith("--")) badArg ??= a;   // 知らない切り替え（打ち間違いを黙って無視しないよう、ログを開いてからエラーにする）
+            else if (string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || args[i + 1].Trim().Length == 0)
+                    argError ??= "--settings の後に settings.json のパスがありません。";
+                else if (settingsArg != null)
+                    argError ??= "--settings が2回あります。";
+                else
+                    settingsArg = args[i + 1];
+                i++;   // パスを読み飛ばす
+            }
+            else if (a.StartsWith("--")) argError ??= $"知らない引数です: {a}（使えるのは --rebuild、--tehai、--settings パス）";
             else positional.Add(a);
         }
         var rebuildOrders = rebuild ? positional : new List<string>();
-        if (!rebuild && positional.Count > 0) settingsArg ??= positional[0];
+        if (!rebuild && positional.Count > 0)
+        {
+            // 通常の処理で書ける位置の引数は、settings.json のパス1つだけ
+            if (settingsArg != null)
+                argError ??= $"settings.json のパスが2つあります（--settings と {positional[0]}）。";
+            else
+                settingsArg = positional[0];
+            if (positional.Count > 1)
+                argError ??= $"余分な引数です: {string.Join(" ", positional.Skip(1))}（通常の処理で書ける位置の引数は、settings.json のパス1つだけです）";
+        }
 
         // settings.json の場所。指定が無ければ exe と同じフォルダ
         // （カレントフォルダではなく exe の場所にするのは、ショートカットやタスクスケジューラーから起動しても同じ設定を読むため）
@@ -75,9 +94,8 @@ internal static class Program
         try
         {
             var settings = LoadSettingsAndOpenLog(settingsPath);
-            if (badArg != null)
-                throw new InvalidOperationException(
-                    $"知らない引数です: {badArg}（使えるのは --rebuild、--tehai、--settings パス）");
+            if (argError != null)
+                throw new InvalidOperationException(argError);
 
             // 二重起動の防止。ログを開いた後に行うので、「別の実行中」もログに残る
             runLock = TryLockRun();

@@ -239,6 +239,9 @@ Friend Module PlanRebuilder
                 Throw
             End Try
             Log($"  作り直しました: {planPath}")
+
+            ' 置き換えられたので、バックアップの古い世代を整理する（通常の処理と同じく、成功したときだけ）
+            If backup IsNot Nothing Then PlanBackup.Prune({backup}, s)
         Finally
             Try
                 Directory.Delete(workRoot, recursive:=True)

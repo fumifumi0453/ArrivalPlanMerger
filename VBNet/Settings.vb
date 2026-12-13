@@ -274,6 +274,13 @@ Public NotInheritable Class RowFilter
 
     Private Const IgnoreCase As StringComparison = StringComparison.OrdinalIgnoreCase
 
+    ''' <summary>使える Operator の名前（settings.json に書く形。エラーのメッセージに使う）。</summary>
+    Friend Shared ReadOnly OperatorNames As String() =
+        {"Equals", "NotEquals", "Contains", "NotContains", "In", "NotIn", "Empty", "NotEmpty", "Regex"}
+
+    ''' <summary>使える Operator（小文字。起動時の確認に使う）。</summary>
+    Friend Shared ReadOnly Operators As New HashSet(Of String)(OperatorNames.Select(Function(n) n.ToLowerInvariant()))
+
     ''' <summary>セルの値がこの条件を満たすか。</summary>
     ''' <param name="cell">判定するセルの値。前後の空白は無視する（Nothing は空として扱う）。</param>
     ''' <exception cref="InvalidOperationException">Operator が上のどれでもないとき。</exception>

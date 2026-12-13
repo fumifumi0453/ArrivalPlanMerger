@@ -132,6 +132,20 @@ Friend Module SettingsLoader
         Dim mapDupTargets = s.TehaiColumnMap.Values.Where(Function(v) Not String.IsNullOrWhiteSpace(v)) _
             .GroupBy(Function(v) v).Where(Function(g) g.Count() > 1).Select(Function(g) g.Key).ToList()
         require(mapDupTargets.Count = 0, $"TehaiColumnMap の写し先が重なっています: {String.Join(", ", mapDupTargets)}")
+        ' 写し先は、入荷予定ファイルに取り込む列（OutputColumns）か、手配情報の抽出条件・オーダー名に使う列でないと、写しても何も変わらない
+        ' （列名の打ち間違いに気づけるよう、エラーにする）
+        Dim tehaiFilterCols = If(If(s.TehaiRowFilters, s.RowFilters), New List(Of RowFilter)()) _
+            .Where(Function(f) f IsNot Nothing).Select(Function(f) f.Column).ToList()
+        Dim mapUnused = s.TehaiColumnMap.Values _
+            .Where(Function(v) Not String.IsNullOrWhiteSpace(v) AndAlso Not s.OutputColumns.Contains(v) AndAlso Not tehaiFilterCols.Contains(v) AndAlso v <> s.OrderNameColumn) _
+            .ToList()
+        require(mapUnused.Count = 0,
+            $"TehaiColumnMap の写し先の列が OutputColumns にありません: {String.Join(", ", mapUnused)}（抽出条件・オーダー名にも使っていないので、写しても何も変わりません）")
+
+        ' 行の抽出条件。Operator の打ち間違いや正しくない正規表現は、行を判定するときに初めてエラーになるので、ここで確かめる
+        require(s.RowFilters IsNot Nothing, "RowFilters が null です。条件が無いときは [] にしてください。")
+        ValidateFilters("RowFilters", s.RowFilters, errors)
+        ValidateFilters("TehaiRowFilters", s.TehaiRowFilters, errors)
 
         ' フォルダ名の形式。{order} が無い、または {name} より後ろにあると、オーダーフォルダの照合ができない
         ' （既存フォルダは「フォルダ名の先頭がオーダー番号で決まる部分と一致するか」で探すため）
@@ -185,6 +199,44 @@ Friend Module SettingsLoader
             Throw New InvalidOperationException("settings.json の誤り:" & Environment.NewLine _
                 & String.Join(Environment.NewLine, errors.Select(Function(e) "  ・" & e)))
         End If
+    End Sub
+
+    ''' <summary>抽出条件（RowFilters・TehaiRowFilters）の書き方を確かめ、誤りを errors に書き足す。</summary>
+    ''' <param name="name">設定の項目名（エラーのメッセージに使う）</param>
+    ''' <param name="filters">抽出条件。Nothing なら確かめない</param>
+    ''' <param name="errors">誤りを書き足すリスト</param>
+    Private Sub ValidateFilters(name As String, filters As List(Of RowFilter), errors As List(Of String))
+        If filters Is Nothing Then Return
+        For i As Integer = 0 To filters.Count - 1
+            Dim f = filters(i)
+            Dim at As String = $"{name} の {i + 1} 件目"
+            If f Is Nothing Then
+                errors.Add($"{at}が空（null）です。")
+                Continue For
+            End If
+            If String.IsNullOrWhiteSpace(f.Column) Then errors.Add($"{at}: Column が空です。")
+            Dim op As String = If(f.[Operator], "").ToLowerInvariant()
+            If Not RowFilter.Operators.Contains(op) Then
+                errors.Add($"{at}: Operator「{f.[Operator]}」は使えません（使えるのは {String.Join(" / ", RowFilter.OperatorNames)}）。")
+                Continue For
+            End If
+            Select Case op
+                Case "in", "notin"
+                    If f.Values Is Nothing OrElse f.Values.Count = 0 OrElse f.Values.Any(Function(v) v Is Nothing) Then
+                        errors.Add($"{at}: Operator が {f.[Operator]} のときは、Values に値を1つ以上書いてください（null は書けません）。")
+                    End If
+                Case "equals", "notequals", "contains", "notcontains", "regex"
+                    If f.Value Is Nothing Then
+                        errors.Add($"{at}: Value が null です。")
+                    ElseIf op = "regex" Then
+                        Try
+                            Dim unused As New Regex(f.Value, RegexOptions.IgnoreCase)
+                        Catch ex As ArgumentException
+                            errors.Add($"{at}: Value「{f.Value}」は正規表現として正しくありません（{ex.Message}）。")
+                        End Try
+                    End If
+            End Select
+        Next
     End Sub
 
     ''' <summary>

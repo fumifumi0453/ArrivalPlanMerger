@@ -48,7 +48,8 @@ Friend Module Program
         '   --settings パス          settings.json のパス
         ' 通常の処理では、位置の引数の1つ目が settings.json のパス（今までどおり）
         Dim rebuild As Boolean = False, tehai As Boolean = False
-        Dim settingsArg As String = Nothing, badArg As String = Nothing
+        ' 引数の誤り（最初の1つ）。打ち間違いを黙って無視しないよう、ログを開いてからエラーにする
+        Dim settingsArg As String = Nothing, argError As String = Nothing
         Dim positional As New List(Of String)()
         Dim i As Integer = 0
         While i < args.Length
@@ -59,19 +60,34 @@ Friend Module Program
                 rebuild = True
             ElseIf String.Equals(a, "--tehai", StringComparison.OrdinalIgnoreCase) Then
                 tehai = True
-            ElseIf String.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase) AndAlso i + 1 < args.Length Then
-                i += 1
-                settingsArg = args(i)
+            ElseIf String.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase) Then
+                If i + 1 >= args.Length OrElse args(i + 1).Trim().Length = 0 Then
+                    If argError Is Nothing Then argError = "--settings の後に settings.json のパスがありません。"
+                ElseIf settingsArg IsNot Nothing Then
+                    If argError Is Nothing Then argError = "--settings が2回あります。"
+                Else
+                    settingsArg = args(i + 1)
+                End If
+                i += 1   ' パスを読み飛ばす
             ElseIf a.StartsWith("--") Then
-                ' 知らない切り替え（打ち間違いを黙って無視しないよう、ログを開いてからエラーにする）
-                If badArg Is Nothing Then badArg = a
+                If argError Is Nothing Then argError = $"知らない引数です: {a}（使えるのは --rebuild、--tehai、--settings パス）"
             Else
                 positional.Add(a)
             End If
             i += 1
         End While
         Dim rebuildOrders As List(Of String) = If(rebuild, positional, New List(Of String)())
-        If Not rebuild AndAlso positional.Count > 0 AndAlso settingsArg Is Nothing Then settingsArg = positional(0)
+        If Not rebuild AndAlso positional.Count > 0 Then
+            ' 通常の処理で書ける位置の引数は、settings.json のパス1つだけ
+            If settingsArg IsNot Nothing Then
+                If argError Is Nothing Then argError = $"settings.json のパスが2つあります（--settings と {positional(0)}）。"
+            Else
+                settingsArg = positional(0)
+            End If
+            If positional.Count > 1 AndAlso argError Is Nothing Then
+                argError = $"余分な引数です: {String.Join(" ", positional.Skip(1))}（通常の処理で書ける位置の引数は、settings.json のパス1つだけです）"
+            End If
+        End If
 
         ' settings.json の場所。指定が無ければ exe と同じフォルダ
         ' （カレントフォルダではなく exe の場所にするのは、ショートカットやタスクスケジューラーから起動しても同じ設定を読むため）
@@ -80,9 +96,8 @@ Friend Module Program
 
         Try
             Dim appSettings As Settings = LoadSettingsAndOpenLog(settingsPath)
-            If badArg IsNot Nothing Then
-                Throw New InvalidOperationException(
-                    $"知らない引数です: {badArg}（使えるのは --rebuild、--tehai、--settings パス）")
+            If argError IsNot Nothing Then
+                Throw New InvalidOperationException(argError)
             End If
 
             ' 二重起動の防止。ログを開いた後に行うので、「別の実行中」もログに残る

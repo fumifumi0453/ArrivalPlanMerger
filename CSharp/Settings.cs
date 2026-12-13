@@ -272,6 +272,13 @@ public sealed class RowFilter
 
     private const StringComparison IgnoreCase = StringComparison.OrdinalIgnoreCase;
 
+    /// <summary>使える Operator の名前（settings.json に書く形。エラーのメッセージに使う）。</summary>
+    internal static readonly string[] OperatorNames =
+        { "Equals", "NotEquals", "Contains", "NotContains", "In", "NotIn", "Empty", "NotEmpty", "Regex" };
+
+    /// <summary>使える Operator（小文字。起動時の確認に使う）。</summary>
+    internal static readonly HashSet<string> Operators = new(OperatorNames.Select(n => n.ToLowerInvariant()));
+
     /// <summary>セルの値がこの条件を満たすか。</summary>
     /// <param name="cell">判定するセルの値。前後の空白は無視する（null は空として扱う）。</param>
     /// <exception cref="InvalidOperationException">Operator が上のどれでもないとき。</exception>

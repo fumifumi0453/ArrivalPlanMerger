@@ -134,6 +134,20 @@ internal static class SettingsLoader
         var mapDupTargets = s.TehaiColumnMap.Values.Where(v => !string.IsNullOrWhiteSpace(v))
             .GroupBy(v => v).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
         Require(mapDupTargets.Count == 0, $"TehaiColumnMap の写し先が重なっています: {string.Join(", ", mapDupTargets)}");
+        // 写し先は、入荷予定ファイルに取り込む列（OutputColumns）か、手配情報の抽出条件・オーダー名に使う列でないと、写しても何も変わらない
+        // （列名の打ち間違いに気づけるよう、エラーにする）
+        var tehaiFilterCols = (s.TehaiRowFilters ?? s.RowFilters ?? new List<RowFilter>())
+            .Where(f => f != null).Select(f => f.Column).ToList();
+        var mapUnused = s.TehaiColumnMap.Values
+            .Where(v => !string.IsNullOrWhiteSpace(v) && !s.OutputColumns.Contains(v) && !tehaiFilterCols.Contains(v) && v != s.OrderNameColumn)
+            .ToList();
+        Require(mapUnused.Count == 0,
+            $"TehaiColumnMap の写し先の列が OutputColumns にありません: {string.Join(", ", mapUnused)}（抽出条件・オーダー名にも使っていないので、写しても何も変わりません）");
+
+        // 行の抽出条件。Operator の打ち間違いや正しくない正規表現は、行を判定するときに初めてエラーになるので、ここで確かめる
+        Require(s.RowFilters != null, "RowFilters が null です。条件が無いときは [] にしてください。");
+        ValidateFilters("RowFilters", s.RowFilters, errors);
+        ValidateFilters("TehaiRowFilters", s.TehaiRowFilters, errors);
 
         // フォルダ名の形式。{order} が無い、または {name} より後ろにあると、オーダーフォルダの照合ができない
         // （既存フォルダは「フォルダ名の先頭がオーダー番号で決まる部分と一致するか」で探すため）
@@ -186,6 +200,42 @@ internal static class SettingsLoader
     /// 相対パスを baseDir 基準の絶対パスにする。絶対パスならそのまま（"." や ".." は整理される）。
     /// 空のときは空のまま返す（空かどうかの確認は <see cref="Validate"/> で行うため、ここではエラーにしない）。
     /// </summary>
+    /// <summary>抽出条件（RowFilters・TehaiRowFilters）の書き方を確かめ、誤りを errors に書き足す。</summary>
+    /// <param name="name">設定の項目名（エラーのメッセージに使う）</param>
+    /// <param name="filters">抽出条件。null なら確かめない</param>
+    /// <param name="errors">誤りを書き足すリスト</param>
+    private static void ValidateFilters(string name, List<RowFilter>? filters, List<string> errors)
+    {
+        if (filters == null) return;
+        for (int i = 0; i < filters.Count; i++)
+        {
+            var f = filters[i];
+            string at = $"{name} の {i + 1} 件目";
+            if (f == null) { errors.Add($"{at}が空（null）です。"); continue; }
+            if (string.IsNullOrWhiteSpace(f.Column)) errors.Add($"{at}: Column が空です。");
+            string op = (f.Operator ?? "").ToLowerInvariant();
+            if (!RowFilter.Operators.Contains(op))
+            {
+                errors.Add($"{at}: Operator「{f.Operator}」は使えません（使えるのは {string.Join(" / ", RowFilter.OperatorNames)}）。");
+                continue;
+            }
+            if (op is "in" or "notin")
+            {
+                if (f.Values == null || f.Values.Count == 0 || f.Values.Any(v => v == null))
+                    errors.Add($"{at}: Operator が {f.Operator} のときは、Values に値を1つ以上書いてください（null は書けません）。");
+            }
+            else if (op is "equals" or "notequals" or "contains" or "notcontains" or "regex")
+            {
+                if (f.Value == null) errors.Add($"{at}: Value が null です。");
+                else if (op == "regex")
+                {
+                    try { _ = new Regex(f.Value, RegexOptions.IgnoreCase); }
+                    catch (ArgumentException ex) { errors.Add($"{at}: Value「{f.Value}」は正規表現として正しくありません（{ex.Message}）。"); }
+                }
+            }
+        }
+    }
+
     private static string ToFullPath(string path, string baseDir) =>
         string.IsNullOrWhiteSpace(path) ? path : Path.GetFullPath(path, baseDir);
 

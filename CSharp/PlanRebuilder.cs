@@ -251,6 +251,9 @@ internal static class PlanRebuilder
                 throw;
             }
             Log($"  作り直しました: {planPath}");
+
+            // 置き換えられたので、バックアップの古い世代を整理する（通常の処理と同じく、成功したときだけ）
+            if (backup != null) PlanBackup.Prune(new[] { backup }, s);
         }
         finally
         {

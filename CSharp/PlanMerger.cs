@@ -86,7 +86,13 @@ internal static class PlanMerger
             Log($"[警告] 入荷予定ファイルに無い列は取り込みません: {string.Join(", ", missing)}");
 
         // 行のキーの作り方と、既存行のキー → 行番号の索引
-        var keys = new RowKeys(plan, map, s, planPath);
+        // 手配情報（--tehai）では、手配情報に無いキー列（例: 分納回数）は照合に使わない。
+        // 手配情報は分納を知らないので、分納回数を「1」とみなして照合すると、入荷予定ファイルに分納回数 2 以降の行しか無い品番が
+        // 別の行として追加されてしまう。オーダー番号・品番などが同じ行が入荷予定ファイルに1行でもあれば、追加しない
+        var ignored = addOnly ? KeyColumnsMissingIn(plan, map, s) : new List<string>();
+        if (ignored.Count > 0)
+            Log($"手配情報に無いキー列は照合に使いません: {string.Join(", ", ignored)}（ほかのキー列が同じ行が入荷予定ファイルにあれば追加しません）");
+        var keys = new RowKeys(plan, map, s, planPath, ignored);
         var index = IndexRows(plan, keys, planPath);
 
         // 3. キーで照合して、上書きまたは追加する
@@ -207,6 +213,15 @@ internal static class PlanMerger
         }
         return insertedCols;
     }
+
+    /// <summary>
+    /// KeyColumns のうち、分割した表に無い列（入荷予定ファイルにはある列）。手配情報（--tehai）で照合に使わない列。
+    /// </summary>
+    /// <param name="plan">入荷予定ファイルの表</param>
+    /// <param name="map">入荷予定ファイルの列番号 → 分割した表の列番号（無い列は -1）</param>
+    /// <param name="s">設定</param>
+    private static List<string> KeyColumnsMissingIn(Table plan, int[] map, Settings s) =>
+        s.KeyColumns.Where(k => plan.IndexOf(k) is int i && i >= 0 && map[i] < 0).ToList();
 
     /// <summary>
     /// 既存行のキー → 行番号の索引を作る（同じキーの行が複数あれば全部。大文字・小文字は区別しない）。
@@ -396,11 +411,12 @@ internal static class PlanMerger
         /// <param name="map">入荷予定ファイルの列番号 → 分割した表の列番号（無い列は -1）</param>
         /// <param name="s">設定</param>
         /// <param name="planPath">入荷予定ファイルのパス（エラーのメッセージ用）</param>
+        /// <param name="ignored">照合に使わないキー列（手配情報 --tehai で、手配情報に無いキー列）。省略したら全部使う</param>
         /// <exception cref="InvalidOperationException">キー列が無いとき</exception>
-        public RowKeys(Table plan, int[] map, Settings s, string planPath)
+        public RowKeys(Table plan, int[] map, Settings s, string planPath, IReadOnlyCollection<string>? ignored = null)
         {
             Columns = s.KeyColumns.Count > 0
-                ? s.KeyColumns
+                ? s.KeyColumns.Where(k => ignored == null || !ignored.Contains(k)).ToList()
                 : plan.Header.Where((h, i) => map[i] >= 0).ToList();
             if (Columns.Count == 0)
                 throw new InvalidOperationException($"入荷予定ファイルと新しいファイルに共通の列がありません: {planPath}");

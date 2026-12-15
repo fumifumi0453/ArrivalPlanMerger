@@ -90,7 +90,14 @@ Friend Module PlanMerger
         End If
 
         ' 行のキーの作り方と、既存行のキー → 行番号の索引
-        Dim keys As New RowKeys(plan, map, s, planPath)
+        ' 手配情報（--tehai）では、手配情報に無いキー列（例: 分納回数）は照合に使わない。
+        ' 手配情報は分納を知らないので、分納回数を「1」とみなして照合すると、入荷予定ファイルに分納回数 2 以降の行しか無い品番が
+        ' 別の行として追加されてしまう。オーダー番号・品番などが同じ行が入荷予定ファイルに1行でもあれば、追加しない
+        Dim ignored As List(Of String) = If(addOnly, KeyColumnsMissingIn(plan, map, s), New List(Of String)())
+        If ignored.Count > 0 Then
+            Log($"手配情報に無いキー列は照合に使いません: {String.Join(", ", ignored)}（ほかのキー列が同じ行が入荷予定ファイルにあれば追加しません）")
+        End If
+        Dim keys As New RowKeys(plan, map, s, planPath, ignored)
         Dim index As Dictionary(Of String, List(Of Integer)) = IndexRows(plan, keys, planPath)
 
         ' 3. キーで照合して、上書きまたは追加する
@@ -205,6 +212,20 @@ Friend Module PlanMerger
             Log($"入荷予定ファイルにキー列「{k}」を追加: {planPath}")
         Next
         Return insertedCols
+    End Function
+
+    ''' <summary>
+    ''' KeyColumns のうち、分割した表に無い列（入荷予定ファイルにはある列）。手配情報（--tehai）で照合に使わない列。
+    ''' </summary>
+    ''' <param name="plan">入荷予定ファイルの表</param>
+    ''' <param name="map">入荷予定ファイルの列番号 → 分割した表の列番号（無い列は -1）</param>
+    ''' <param name="s">設定</param>
+    Private Function KeyColumnsMissingIn(plan As Table, map As Integer(), s As Settings) As List(Of String)
+        Return s.KeyColumns.Where(
+            Function(k)
+                Dim i As Integer = plan.IndexOf(k)
+                Return i >= 0 AndAlso map(i) < 0
+            End Function).ToList()
     End Function
 
     ''' <summary>
@@ -410,10 +431,11 @@ Friend Module PlanMerger
         ''' <param name="map">入荷予定ファイルの列番号 → 分割した表の列番号（無い列は -1）</param>
         ''' <param name="s">設定</param>
         ''' <param name="planPath">入荷予定ファイルのパス（エラーのメッセージ用）</param>
+        ''' <param name="ignored">照合に使わないキー列（手配情報 --tehai で、手配情報に無いキー列）。Nothing なら全部使う</param>
         ''' <exception cref="InvalidOperationException">キー列が無いとき</exception>
-        Public Sub New(plan As Table, map As Integer(), s As Settings, planPath As String)
+        Public Sub New(plan As Table, map As Integer(), s As Settings, planPath As String, Optional ignored As IReadOnlyCollection(Of String) = Nothing)
             Columns = If(s.KeyColumns.Count > 0,
-                s.KeyColumns,
+                s.KeyColumns.Where(Function(k) ignored Is Nothing OrElse Not ignored.Contains(k)).ToList(),
                 plan.Header.Where(Function(h, i) map(i) >= 0).ToList())
             If Columns.Count = 0 Then
                 Throw New InvalidOperationException($"入荷予定ファイルと新しいファイルに共通の列がありません: {planPath}")
